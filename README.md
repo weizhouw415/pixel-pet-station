@@ -4,6 +4,18 @@ ESP32-S3-Touch-LCD-3.49 V2 / Rev1.1 的像素宠物桌面屏。单屏显示 Clau
 
 电脑端运行在 macOS：本地识别语音，显示可编辑的确认框，用户确认后再创建所选助手的任务。按一次实体键开始录音、再次按键结束；点击宠物选择目标。余额和额度读取依赖本机 Codex 登录与返回的数据；余额不是 API 账户余额。
 
+## 界面设计
+
+以下为设计示意，数字和文字仅用于展示。
+
+**双宠物与用量**
+
+![双宠物与 Codex 用量界面设计](design/codex-quota-three-rows.png)
+
+**语音确认与任务结果**
+
+![语音确认、任务结果与继续聊天界面设计](design/voice-screen-design.png)
+
 ## 目录
 
 - `firmware/PetStation/`：ESP32 Arduino 固件及其设备驱动，基于微雪示例；原示例许可证见 `firmware/LICENSE.waveshare`。
