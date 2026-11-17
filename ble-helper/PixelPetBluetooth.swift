@@ -17,6 +17,8 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var ackChar: CBCharacteristic?
     var voiceChar: CBCharacteristic?
     var pending: Data?
+    var uiQueue = [Data]()
+    var writing = false
     var lastAck = Date.distantPast
     var lastWrite = Date.distantPast
     var ready = false
@@ -55,7 +57,7 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         ready=false;peripheral=nil;emit("DISCONNECTED");scan()
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        ready=false;writeChar=nil;ackChar=nil;peripheral=nil;emit("DISCONNECTED");scan()
+        ready=false;writeChar=nil;ackChar=nil;peripheral=nil;writing=false;uiQueue.removeAll();emit("DISCONNECTED");scan()
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard error == nil, let services=p.services else { manager.cancelPeripheralConnection(p);return }
@@ -80,6 +82,16 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     func receiveVoice(_ data:Data) {
         let bytes=[UInt8](data);guard let type=bytes.first else {return}
+        if type == 0xb3 {
+            guard bytes.count >= 30, let key=voiceKey else {return}
+            do {
+                let nonce=try AES.GCM.Nonce(data:Data(bytes[1..<13]))
+                let box=try AES.GCM.SealedBox(nonce:nonce,ciphertext:Data(bytes[13..<(bytes.count-16)]),tag:Data(bytes[(bytes.count-16)..<bytes.count]))
+                let plain=try AES.GCM.open(box,using:key,authenticating:Data([0xb3]))
+                if plain.count == 5 {emit("UI_EVENT "+plain.base64EncodedString())}
+            } catch {emit("UI_AUTH_ERROR")}
+            return
+        }
         if type==0xa1 {
             guard bytes.count==14,bytes[9]<2 else {return}
             let count=Int(UInt32(bytes[10]) | UInt32(bytes[11])<<8 | UInt32(bytes[12])<<16 | UInt32(bytes[13])<<24)
@@ -105,12 +117,26 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         } catch {voiceNonce=Data();voiceBytes=Data();emit("VOICE_ERROR authentication")}
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        if error != nil {emit("ERROR write");manager.cancelPeripheralConnection(p)}
+        writing=false
+        if error != nil {emit("ERROR write");manager.cancelPeripheralConnection(p);return}
+        sendPending()
     }
     func enqueue(_ bytes: Data) {pending=bytes;sendPending()}
+    func enqueueUI(_ plain: Data) {
+        guard let key=voiceKey,ready else {emit("UI_SEND_ERROR");return}
+        do {
+            let sealed=try AES.GCM.seal(plain,using:key,authenticating:Data([0xb2]))
+            guard let combined=sealed.combined else {emit("UI_SEND_ERROR");return}
+            uiQueue.append(Data([0xb2])+combined);sendPending()
+        } catch {emit("UI_SEND_ERROR")}
+    }
     func sendPending() {
-        guard ready, let p=peripheral, let c=writeChar, let data=pending else {return}
-        pending=nil;lastWrite=Date();p.writeValue(data,for:c,type:.withResponse)
+        guard ready, !writing, let p=peripheral, let c=writeChar else {return}
+        let data: Data
+        if !uiQueue.isEmpty {data=uiQueue.removeFirst()}
+        else if let value=pending {data=value;pending=nil;lastWrite=Date()}
+        else {return}
+        writing=true;p.writeValue(data,for:c,type:.withResponse)
     }
     func check() {
         if ready && lastWrite > lastAck && Date().timeIntervalSince(lastAck)>12, let p=peripheral {
@@ -122,6 +148,10 @@ let helper=Helper();helper.start()
 DispatchQueue.global(qos:.utility).async {
     while let line=readLine() {
         let text=line.trimmingCharacters(in:.whitespacesAndNewlines)
+        if text.hasPrefix("UI ") {
+            if let plain=Data(base64Encoded:String(text.dropFirst(3))), plain.count <= 120 {DispatchQueue.main.async {helper.enqueueUI(plain)}}
+            continue
+        }
         guard text.count == 24 || text.count == 40 || text.count == 48 else {continue}
         var bytes=[UInt8](); var cursor=text.startIndex;var valid=true
         while cursor < text.endIndex {

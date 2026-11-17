@@ -89,6 +89,7 @@ static void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_
   lv_disp_flush_ready(drv);
 }
 
+extern bool pet_screen_touch(bool pressed);
 static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
   //static uint8_t read_touchpad_cmd[8] = {0xb5, 0xab, 0xa5, 0x5a, 0x0, 0x0, 0x0, 0x8};
@@ -103,6 +104,7 @@ static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
   //ESP_LOGI("Touch","%d,%d",buff[0],buff[1]);
   if (buff[1]>0 && buff[1]<5)
   {
+    if(pet_screen_touch(true)){data->state=LV_INDEV_STATE_REL;return;}
     data->state = LV_INDEV_STATE_PR;
 #if (Rotated == USER_DISP_ROT_NONO)
     if(pointX > EXAMPLE_LCD_V_RES) pointX = EXAMPLE_LCD_V_RES;
@@ -118,6 +120,7 @@ static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
   }
   else 
   {
+    pet_screen_touch(false);
     data->state = LV_INDEV_STATE_REL;
   }
 }

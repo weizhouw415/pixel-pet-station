@@ -5,7 +5,8 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT/'vendor'))
 import serial
-from voice_pipeline import accept_voice, view_result
+from voice_pipeline import accept_voice
+import screen_dialog
 
 def get_events(provider,now=None):
     now=time.time() if now is None else now
@@ -57,7 +58,7 @@ class Quotas:
         threading.Thread(target=run,daemon=True).start()
 
 class Bluetooth:
-    def __init__(self,key):self.key=key;self.proc=None;self.ready=False;self.ack_seen=False;self.last_ack_saved=0;self.events=queue.Queue();self.next_retry=0
+    def __init__(self,key):self.key=key;self.proc=None;self.ready=False;self.ack_seen=False;self.last_ack_saved=0;self.events=queue.Queue();self.next_retry=0;self.write_lock=threading.Lock()
     def start(self):
         if self.proc is not None or time.monotonic()<self.next_retry:return
         app=ROOT/'ble-helper/PixelPet Bluetooth.app/Contents/MacOS/PixelPetBluetooth'
@@ -80,9 +81,11 @@ class Bluetooth:
             elif event.startswith('VOICE_DATA '):
                 parts=event.split(' ',2)
                 if len(parts)==3 and parts[1] in ('0','1'):accept_voice(int(parts[1]),parts[2])
+            elif event.startswith('UI_EVENT '):screen_dialog.accept_event(event.split(' ',1)[1])
+            elif event in ('UI_SEND_ERROR','UI_AUTH_ERROR'):screen_dialog.disconnected();print('屏幕交互连接异常',flush=True)
             elif event.startswith('VOICE_ERROR'):
                 print('语音传输未完成，请重试',flush=True)
-                threading.Thread(target=view_result,args=('语音传输未完成','语音数据不完整或校验失败。请靠近电脑后重新按住 BOOT 键录音。'),daemon=True).start()
+                threading.Thread(target=screen_dialog.show,args=(3,0,'语音传输未完成，请靠近电脑后重新录音。'),daemon=True).start()
             elif event=='ACK':
                 if not self.ack_seen:print('蓝牙数据回执正常',flush=True);self.ack_seen=True
                 if time.monotonic()-self.last_ack_saved>=30:
@@ -90,13 +93,23 @@ class Bluetooth:
                     except OSError:pass
                     self.last_ack_saved=time.monotonic()
             elif event in ('DISCONNECTED','EXIT') or event.startswith('ERROR'):
-                self.ready=False;print('蓝牙:',event,flush=True)
+                self.ready=False;screen_dialog.disconnected();print('蓝牙:',event,flush=True)
                 if event=='EXIT':self.proc=None;self.next_retry=time.monotonic()+15
             elif event in ('SCANNING','CONNECTING','CONNECTED','VOICE_READY','VOICE_BEGIN'):print('蓝牙:',event,flush=True)
     def send(self,a,b,p,w,r1,r2,balance):
         if not self.ready or not self.proc:return False
         payload=self.key+bytes([a,b,255 if p<0 else min(p,100),255 if w<0 else min(w,100)])+struct.pack('<III',r1,r2,balance)
-        try:self.proc.stdin.write(payload.hex()+'\n');self.proc.stdin.flush();return True
+        try:
+            with self.write_lock:self.proc.stdin.write(payload.hex()+'\n');self.proc.stdin.flush()
+            return True
+        except (OSError,BrokenPipeError):self.ready=False;return False
+
+    def send_screen(self,frames):
+        if not self.ready or not self.proc:return False
+        try:
+            with self.write_lock:
+                self.proc.stdin.write(''.join('UI '+x+'\n' for x in frames));self.proc.stdin.flush()
+            return True
         except (OSError,BrokenPipeError):self.ready=False;return False
 
 def main():
@@ -107,6 +120,7 @@ def main():
         ble=Bluetooth(key)
     except (OSError,ValueError) as exc:
         print('蓝牙密钥不可用:',exc,flush=True);ble=None
+    screen_dialog.set_sender(ble.send_screen if ble else None)
     quotas=Quotas();conn=None;serial_retry=0;last_transport=''
     while True:
         now=time.monotonic();quotas.update()

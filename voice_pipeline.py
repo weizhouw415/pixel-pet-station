@@ -1,16 +1,11 @@
-"""Handle authenticated BLE recordings locally; submission always requires user confirmation."""
+"""Local transcription and assistant sessions, confirmed on the device."""
 import audioop,base64,json,os,subprocess,sys,tempfile,threading,time,uuid,wave
 from pathlib import Path
+import screen_dialog
 ROOT=Path(__file__).resolve().parent
-sys.path.insert(0,str(ROOT/"voice-deps"))
+sys.path.insert(0,str(ROOT/'voice-deps'))
 BUSY=threading.Lock()
-
-def view_result(title,text):
-    dest=ROOT/'runtime'/'voice-result.txt'
-    fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-    with os.fdopen(fd,'w') as f:f.write(text)
-    app=ROOT/'voice-helper/TaskResult.app/Contents/MacOS/TaskResult'
-    subprocess.Popen([str(app),title,str(dest)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+SESSIONS={}
 
 def choose_codex_model():
     from codex_usage import Server
@@ -22,67 +17,48 @@ def choose_codex_model():
         return default['id']
     finally:s.close()
 
-def run_codex_in_client(text, workspace, model, timeout=1800):
-    """Run one confirmed task and open its actual CLI session in Codex."""
-    result_path = workspace / 'result.txt'
-    command = ['codex', 'exec', '--json', '--output-last-message', str(result_path),
-               '--skip-git-repo-check', '-m', model, '-C', str(workspace), '-']
-    thread_id = None
-    opened = False
-    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8') as errors:
-        proc = subprocess.Popen(command, cwd=workspace, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
-        def read_events():
-            nonlocal thread_id, opened
-            for line in proc.stdout:
-                try:
-                    event = json.loads(line)
-                    if event.get('type') == 'thread.started' and thread_id is None:
-                        thread_id = str(uuid.UUID(event['thread_id']))
-                    elif event.get('type') == 'turn.started' and thread_id and not opened:
-                        try:
-                            subprocess.run(['/usr/bin/open', '-b', 'com.openai.codex',
-                                            'codex://threads/' + thread_id],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=True)
-                            opened = True
-                        except (OSError, subprocess.SubprocessError) as error:
-                            print('无法自动打开 Codex 聊天:', error, flush=True)
-                except (ValueError, KeyError, TypeError, AttributeError):
-                    continue
-        reader = threading.Thread(target=read_events, daemon=True)
-        reader.start()
-        try:
-            proc.stdin.write(text)
-            proc.stdin.close()
-            proc.wait(timeout=timeout)
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-        finally:
-            reader.join(timeout=12)
-            proc.stdout.close()
-        errors.seek(0)
-        error_text = errors.read()[-4000:]
-    if result_path.exists():
-        result_path.chmod(0o600)
-        response = result_path.read_text().strip()
+def run_codex(text,workspace,session):
+    result=workspace/('result-'+uuid.uuid4().hex+'.txt')
+    common=['--json','--output-last-message',str(result),'--skip-git-repo-check']
+    if session:
+        command=['codex','exec','resume',*common,'-m',choose_codex_model(),session,'-']
     else:
-        response = ''
-    if not response:
-        response = ('任务未完成。\n' + error_text if proc.returncode else '任务已完成，但没有文本输出。')
-        result_path.write_text(response)
-        result_path.chmod(0o600)
-    if thread_id:
-        # Store only the identifier, never the user's prompt or transcription.
-        (workspace / 'codex-thread.txt').write_text(thread_id + '\n')
-        (workspace / 'codex-thread.txt').chmod(0o600)
-    return proc.returncode, response
+        command=['codex','exec',*common,'-m',choose_codex_model(),'-C',str(workspace),'-']
+    p=subprocess.run(command,input=text,text=True,cwd=workspace,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1800)
+    thread=session
+    errors=[]
+    for line in p.stdout.splitlines():
+        try:
+            event=json.loads(line)
+            if event.get('type')=='thread.started':thread=str(uuid.UUID(event['thread_id']))
+            if event.get('type') in ('error','turn.failed'):
+                detail=event.get('error') or event
+                if isinstance(detail,dict):detail=detail.get('message') or detail.get('error') or ''
+                if detail:errors.append(str(detail))
+        except (ValueError,KeyError,TypeError,AttributeError):pass
+    answer=result.read_text().strip() if result.exists() else ''
+    if result.exists():result.chmod(0o600)
+    if p.returncode:
+        detail='; '.join(errors[-3:]) or p.stderr.strip()[-1000:] or ('退出码 '+str(p.returncode))
+        raise RuntimeError('Codex 任务未完成。\n'+detail)
+    if not thread:raise RuntimeError('Codex 没有返回会话编号，无法继续聊天。')
+    return answer or '任务已完成，但没有文本输出。',thread
+
+def run_claude(text,workspace,session):
+    command=['claude','-p','--output-format','json']
+    command+=['--resume',session] if session else ['--session-id',str(uuid.uuid4())]
+    p=subprocess.run(command,input=text,text=True,cwd=workspace,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1800)
+    try:result=json.loads(p.stdout)
+    except (json.JSONDecodeError,TypeError):raise RuntimeError('Claude Code 未返回有效结果。')
+    if p.returncode or result.get('is_error'):raise RuntimeError('Claude Code 任务未完成。'+str(result.get('result') or p.stderr[-1000:]))
+    try:thread=str(uuid.UUID(result['session_id']))
+    except (KeyError,ValueError,TypeError):raise RuntimeError('Claude Code 没有返回会话编号，无法继续聊天。')
+    return str(result.get('result') or '任务已完成，但没有文本输出。'),thread
 
 def run_voice(page,encoded):
-    if not BUSY.acquire(blocking=False):return
-    wavpath=None;transcript_path=None
+    if not BUSY.acquire(timeout=5):return
+    wavpath=None
+    previous=None
     try:
         raw=base64.b64decode(encoded,validate=True)
         if not 1000<=len(raw)<=128000:raise ValueError('语音数据长度不正确')
@@ -91,47 +67,34 @@ def run_voice(page,encoded):
         if level<5 or peak<30:raise RuntimeError('录音音量过低，请靠近小板重新说话。')
         gain=min(8.0,4000.0/max(level,1),28000.0/max(peak,1))
         if gain>1.0:pcm=audioop.mul(pcm,2,gain)
-        print(f'语音诊断: 时长 {len(pcm)/16000:.1f} 秒，音量 {level}，增益 {gain:.1f}',flush=True)
         fd,wavpath=tempfile.mkstemp(prefix='pet-speech-',suffix='.wav',dir=ROOT/'runtime');os.fchmod(fd,0o600)
         with os.fdopen(fd,'wb') as output:
             with wave.open(output,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000);w.writeframes(pcm)
+        screen_dialog.status(page,'正在识别语音，请稍候。')
         from faster_whisper import WhisperModel
         model=WhisperModel(str(ROOT/'voice-model'),device='cpu',compute_type='int8',local_files_only=True)
         segments,_=model.transcribe(wavpath,language='zh',beam_size=3,vad_filter=False)
-        transcription=''.join(segment.text for segment in segments).strip()
-        if not transcription:raise RuntimeError('没有识别到语音，请重试。')
-        fd,transcript_path=tempfile.mkstemp(prefix='pet-text-',suffix='.txt',dir=ROOT/'runtime');os.fchmod(fd,0o600)
-        with os.fdopen(fd,'w') as f:f.write(transcription)
-        app=ROOT/'voice-helper/SpeechConfirm.app/Contents/MacOS/SpeechConfirm'
-        result=subprocess.run([str(app),transcript_path,str(page)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=180)
-        if result.returncode:raise RuntimeError('语音识别程序未正常运行')
-        obj=json.loads(result.stdout.strip());status=obj.get('status')
-        if status in ('cancelled','empty'):return
-        if status!='confirmed':raise RuntimeError({'speech_permission_denied':'请在系统设置中允许“像素宠物语音”使用语音识别。','on_device_unavailable':'本机中文离线语音识别不可用，请检查 macOS 语言和听写设置。','recognition_error':'语音识别失败，请重试。'}.get(status,'语音识别未完成'))
-        text=obj.get('text','').strip()
-        if not text:return
-        workspace=ROOT/'tasks'/time.strftime('%Y%m%d-%H%M%S')
-        workspace.mkdir(parents=True,exist_ok=False,mode=0o700)
-        if page==0:
-            model=choose_codex_model()
-            label='Codex 语音任务'
-            returncode,response=run_codex_in_client(text,workspace,model)
-        elif page==1:
-            command=['claude','-p','--output-format','text']
-            label='Claude Code 语音任务'
-            p=subprocess.run(command,input=text,text=True,cwd=workspace,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1800)
-            returncode=p.returncode
-            response=p.stdout.strip() or ('任务未完成。\n'+p.stderr[-4000:] if p.returncode else '任务已完成，但没有文本输出。')
-            (workspace/'result.txt').write_text(response);(workspace/'result.txt').chmod(0o600)
-        else:raise ValueError('无效助手选择')
-        view_result(label+('完成' if returncode==0 else '未完成'),response)
-    except Exception as e:
-        view_result('语音任务未完成',str(e))
+        text=''.join(segment.text for segment in segments).strip()
+        if not text:raise RuntimeError('没有识别到语音，请重试。')
+        if screen_dialog.show(1,page,text)!=1:return
+        screen_dialog.status(page,'任务处理中，请稍候。')
+        previous=SESSIONS.pop(page,None)
+        if previous:workspace,session=previous
+        else:
+            (ROOT/'tasks').mkdir(parents=True,exist_ok=True,mode=0o700)
+            workspace=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'),dir=ROOT/'tasks'))
+            session=None
+        answer,session=(run_codex(text,workspace,session) if page==0 else run_claude(text,workspace,session))
+        # Continuing is explicitly chosen on the result screen.
+        if screen_dialog.show(2,page,answer)==3:SESSIONS[page]=(workspace,session)
+    except Exception as exc:
+        if previous:SESSIONS[page]=previous
+        print('语音任务未完成:',type(exc).__name__,flush=True)
+        screen_dialog.show(3,page,str(exc))
     finally:
-        for path in (wavpath,transcript_path):
-            if path:
-                try:os.unlink(path)
-                except OSError:pass
+        if wavpath:
+            try:os.unlink(wavpath)
+            except OSError:pass
         BUSY.release()
 
 def accept_voice(page,encoded):

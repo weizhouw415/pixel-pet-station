@@ -4,7 +4,11 @@
 #include "i2c_bsp.h"
 #include "src/lcd_bl_bsp/lcd_bl_pwm_bsp.h"
 #include <lvgl.h>
+#include <Preferences.h>
 #include <time.h>
+#include <esp_random.h>
+#include <mbedtls/gcm.h>
+#include "voice_key.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLE2902.h>
@@ -16,7 +20,34 @@ extern "C" void example_lvgl_unlock(void);
 extern "C" const lv_font_t pet_font;
 extern "C" const lv_font_t pet_number_font;
 extern "C" const lv_font_t pet_small_font;
+extern "C" const lv_font_t pet_text_font;
 
+static Preferences screen_preferences;
+static volatile uint32_t screen_last_activity=0;
+static volatile bool screen_asleep=false;
+static unsigned int screen_timeout=10;
+static portMUX_TYPE screen_mutex=portMUX_INITIALIZER_UNLOCKED;
+static bool wake_screen(){
+ portENTER_CRITICAL(&screen_mutex);
+ bool was_asleep=screen_asleep;screen_asleep=false;screen_last_activity=millis();
+ portEXIT_CRITICAL(&screen_mutex);
+ if(was_asleep)setUpduty(LCD_PWM_MODE_255);
+ return was_asleep;
+}
+extern "C" bool pet_screen_touch(bool pressed){
+ static bool suppress=false;
+ if(!pressed){suppress=false;return false;}
+ if(wake_screen())suppress=true;
+ return suppress;
+}
+extern "C" bool pet_screen_button(void){return wake_screen();}
+static void check_screen_timeout(){
+ portENTER_CRITICAL(&screen_mutex);
+ bool turn_off=!screen_asleep && screen_timeout && (uint32_t)(millis()-screen_last_activity)>=screen_timeout*60000UL;
+ if(turn_off)screen_asleep=true;
+ portEXIT_CRITICAL(&screen_mutex);
+ if(turn_off)setUpduty(LCD_PWM_MODE_0);
+}
 static int page=0, states[2]={6,6}, primary=-1, weekly=-1, frame=0;
 static unsigned long last_rx=0;
 static uint32_t quota_reset[2]={0,0}, credit_balance=0xffffffff;
@@ -34,8 +65,8 @@ static void rect(lv_obj_t *parent,int x,int y,int w,int h,uint32_t c,int radius=
 static lv_obj_t *label(lv_obj_t *parent,int x,int y,const char *s,uint32_t c,const lv_font_t *font=&pet_font) {
   lv_obj_t *o=lv_label_create(parent);lv_obj_set_pos(o,x,y);lv_obj_set_style_text_font(o,font,0);lv_obj_set_style_text_color(o,lv_color_hex(c),0);lv_label_set_text(o,s);return o;
 }
-static void draw_pet(int which) {
-  lv_obj_t *pet=pets[which];lv_obj_clean(pet); int s=states[which]; uint32_t fur=which?0xe2a080:0xe8c8a5, ink=0x263941;
+static void paint_pet(lv_obj_t *pet,int which,int s) {
+  lv_obj_clean(pet); uint32_t fur=which?0xe2a080:0xe8c8a5, ink=0x263941;
   if(which==page)rect(pet,0,0,96,96,which?orange:mint,48);
   rect(pet,2,2,92,92,which?0x44332f:0x203b39,46);
   if(which==0){rect(pet,20,19,12,22,fur);rect(pet,64,19,12,22,fur);rect(pet,20,26,56,49,fur);rect(pet,14,38,68,30,fur);rect(pet,20,26,7,15,0xd98e87);rect(pet,69,26,7,15,0xd98e87);}
@@ -50,6 +81,8 @@ static void draw_pet(int which) {
   else if(s==4){rect(pet,20,frame?13:15,56,14,amber,6);rect(pet,16,frame?25:27,64,5,0xd79f4c);}
   else if(s>=5){rect(pet,20,16,56,17,0x8498bd,8);label(pet,78,frame?6:10,"z",0xc4d4ec);}
 }
+static void draw_pet(int which) { paint_pet(pets[which],which,states[which]); }
+static void draw_dialog_pet();
 static void refresh() {
   for(int i=0;i<2;i++){
     int st=states[i];lv_label_set_text(titles_obj[i],titles[st]);lv_label_set_text(subtitles_obj[i],subtitles[st]);
@@ -81,11 +114,37 @@ static void refresh() {
   }
   draw_pet(1);draw_pet(0);
 }
-static void select_cb(lv_event_t *event){if(voice_status)return;page=(int)(intptr_t)lv_event_get_user_data(event);refresh();}
+static volatile bool screen_dialog_open=false;
+static void select_cb(lv_event_t *event){if(voice_status||screen_dialog_open)return;page=(int)(intptr_t)lv_event_get_user_data(event);refresh();}
+static void dialog_on_disconnect();
 static void tick(lv_timer_t *) {
  frame=!frame;
- if(last_rx&&millis()-last_rx>15000){states[0]=states[1]=5;last_rx=0;lv_label_set_text(connection_label,"--");refresh();}
+ if(last_rx&&millis()-last_rx>15000){states[0]=states[1]=5;last_rx=0;lv_label_set_text(connection_label,"--");dialog_on_disconnect();refresh();}
+ else if(screen_dialog_open){draw_dialog_pet();}
  else {draw_pet(1);draw_pet(0);}
+}
+static lv_obj_t *settings_panel=nullptr,*settings_value=nullptr;
+static void settings_adjust(lv_event_t *e){
+ int delta=(int)(intptr_t)lv_event_get_user_data(e);
+ int value=constrain((int)screen_timeout+delta,1,60);
+ screen_timeout=value;screen_preferences.putUInt("minutes",screen_timeout);
+ char text[16];snprintf(text,sizeof(text),"%u min",screen_timeout);lv_label_set_text(settings_value,text);
+}
+static void settings_toggle(lv_event_t *e){
+ if(lv_obj_has_flag(settings_panel,LV_OBJ_FLAG_HIDDEN))lv_obj_clear_flag(settings_panel,LV_OBJ_FLAG_HIDDEN);
+ else lv_obj_add_flag(settings_panel,LV_OBJ_FLAG_HIDDEN);
+}
+static void settings_init(){
+ lv_obj_t *gear=lv_btn_create(screen);lv_obj_set_pos(gear,608,4);lv_obj_set_size(gear,29,27);lv_obj_set_style_pad_all(gear,0,0);lv_obj_set_style_bg_opa(gear,LV_OPA_TRANSP,0);lv_obj_set_style_shadow_width(gear,0,0);lv_obj_add_event_cb(gear,settings_toggle,LV_EVENT_CLICKED,NULL);
+ lv_obj_t *g=lv_label_create(gear);lv_label_set_text(g,LV_SYMBOL_SETTINGS);lv_obj_center(g);
+ settings_panel=lv_obj_create(screen);lv_obj_set_pos(settings_panel,390,36);lv_obj_set_size(settings_panel,242,126);lv_obj_set_style_bg_color(settings_panel,lv_color_hex(0x1d303b),0);lv_obj_set_style_border_color(settings_panel,lv_color_hex(0x49776f),0);lv_obj_set_style_radius(settings_panel,8,0);lv_obj_clear_flag(settings_panel,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(settings_panel,LV_OBJ_FLAG_HIDDEN);
+ label(settings_panel,8,0,"熄屏时间",mint,&pet_text_font);
+ settings_value=label(settings_panel,82,38,"",0xf1f3e9,&pet_text_font);char text[16];snprintf(text,sizeof(text),"%u min",screen_timeout);lv_label_set_text(settings_value,text);
+ for(int i=0;i<2;i++){
+  lv_obj_t *b=lv_btn_create(settings_panel);lv_obj_set_pos(b,i?158:12,32);lv_obj_set_size(b,48,40);lv_obj_set_style_bg_color(b,lv_color_hex(i?mint:0x40525b),0);lv_obj_add_event_cb(b,settings_adjust,LV_EVENT_CLICKED,(void*)(intptr_t)(i?1:-1));
+  lv_obj_t *t=lv_label_create(b);lv_label_set_text(t,i?"+":"-");lv_obj_set_style_text_color(t,lv_color_hex(i?0x10252a:0xffffff),0);lv_obj_center(t);
+ }
+ lv_obj_t *close=lv_btn_create(settings_panel);lv_obj_set_pos(close,196,0);lv_obj_set_size(close,25,25);lv_obj_set_style_pad_all(close,0,0);lv_obj_add_event_cb(close,settings_toggle,LV_EVENT_CLICKED,NULL);lv_obj_t *x=lv_label_create(close);lv_label_set_text(x,"X");lv_obj_center(x);
 }
 static void ui_init(){
  screen=lv_scr_act();lv_obj_set_style_bg_color(screen,lv_color_hex(bg),0);lv_obj_clear_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
@@ -93,11 +152,11 @@ static void ui_init(){
  for(int i=0;i<2;i++){
    markers[i]=lv_obj_create(screen);lv_obj_remove_style_all(markers[i]);lv_obj_set_pos(markers[i],i?139:310,15);lv_obj_set_size(markers[i],7,7);lv_obj_set_style_bg_opa(markers[i],LV_OPA_COVER,0);lv_obj_set_style_bg_color(markers[i],lv_color_hex(i?orange:mint),0);lv_obj_set_style_radius(markers[i],4,0);lv_obj_clear_flag(markers[i],LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
  }
- dot=lv_obj_create(screen);lv_obj_remove_style_all(dot);lv_obj_set_pos(dot,470,17);lv_obj_set_size(dot,7,7);lv_obj_set_style_radius(dot,4,0);lv_obj_set_style_bg_opa(dot,LV_OPA_COVER,0);
- connection_label=label(screen,482,11,"--",0x9aafb4,&lv_font_montserrat_14);
- rect(screen,548,12,24,12,0x829ca1,2);rect(screen,550,14,20,8,bg,1);rect(screen,572,15,3,6,0x829ca1,1);
- battery_fill=lv_obj_create(screen);lv_obj_remove_style_all(battery_fill);lv_obj_set_pos(battery_fill,551,15);lv_obj_set_size(battery_fill,1,6);lv_obj_set_style_bg_color(battery_fill,lv_color_hex(mint),0);lv_obj_set_style_bg_opa(battery_fill,LV_OPA_COVER,0);lv_obj_clear_flag(battery_fill,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
- battery_label=label(screen,578,11,"--",0x9ce4c9,&lv_font_montserrat_14);
+ dot=lv_obj_create(screen);lv_obj_remove_style_all(dot);lv_obj_set_pos(dot,438,17);lv_obj_set_size(dot,7,7);lv_obj_set_style_radius(dot,4,0);lv_obj_set_style_bg_opa(dot,LV_OPA_COVER,0);
+ connection_label=label(screen,450,11,"--",0x9aafb4,&lv_font_montserrat_14);
+ rect(screen,508,12,24,12,0x829ca1,2);rect(screen,510,14,20,8,bg,1);rect(screen,532,15,3,6,0x829ca1,1);
+ battery_fill=lv_obj_create(screen);lv_obj_remove_style_all(battery_fill);lv_obj_set_pos(battery_fill,511,15);lv_obj_set_size(battery_fill,1,6);lv_obj_set_style_bg_color(battery_fill,lv_color_hex(mint),0);lv_obj_set_style_bg_opa(battery_fill,LV_OPA_COVER,0);lv_obj_clear_flag(battery_fill,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+ battery_label=label(screen,538,11,"--",0x9ce4c9,&lv_font_montserrat_14);
  rect(screen,10,34,620,1,0x344650);rect(screen,230,44,1,112,0x344650);
  for(int i=0;i<2;i++){
    int x=i?8:238;int tx=i?110:340;
@@ -119,7 +178,7 @@ static void ui_init(){
  for(int i=0;i<2;i++){
    lv_obj_t *touch=lv_obj_create(screen);lv_obj_remove_style_all(touch);lv_obj_set_pos(touch,i?0:232,38);lv_obj_set_size(touch,225,128);lv_obj_clear_flag(touch,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(touch,LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(touch,select_cb,LV_EVENT_CLICKED,(void*)(intptr_t)i);
  }
- refresh();lv_timer_create(tick,500,NULL);
+ settings_init();refresh();lv_timer_create(tick,500,NULL);
 }
 
 #define PET_SERVICE_UUID "1a68756b-f84e-4fc3-bf5b-96bd4c94d001"
@@ -131,10 +190,189 @@ static BLEServer *ble_server = nullptr;
 static bool update_values(int a,int b,int p,int w,uint32_t r1,uint32_t r2,uint32_t balance,bool is_ble) {
   if(a<0||a>6||b<0||b>6||p < -1||p>100||w < -1||w>100)return false;
   if(!example_lvgl_lock(500))return false;
+  if((a==1 && states[0]!=1)||(b==1 && states[1]!=1))wake_screen();
   states[0]=a;states[1]=b;primary=p;weekly=w;quota_reset[0]=r1;quota_reset[1]=r2;credit_balance=balance;last_rx=millis();lv_label_set_text(connection_label,is_ble?"BLE":"USB");refresh();example_lvgl_unlock();return true;
+}
+// Encrypted screen messages are assembled only in order; actions carry the same request ID.
+static lv_obj_t *dialog_panel=nullptr,*dialog_text=nullptr,*dialog_heading=nullptr,*dialog_left=nullptr,*dialog_right=nullptr,*dialog_prev=nullptr,*dialog_next=nullptr,*dialog_pager=nullptr,*dialog_pet=nullptr,*dialog_pet_name=nullptr,*dialog_tail=nullptr;
+static bool dialog_waiting=false;
+static char dialog_buffer[3001];
+static uint32_t dialog_id=0;static uint16_t dialog_len=0,dialog_received=0;static uint8_t dialog_mode=0,dialog_target=0;
+static void dialog_on_disconnect(){if(dialog_panel){screen_dialog_open=false;lv_obj_add_flag(dialog_panel,LV_OBJ_FLAG_HIDDEN);}}
+static uint32_t rd32(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
+static void dialog_action(lv_event_t *e){
+ if(dialog_waiting)return;
+ int side=(int)(intptr_t)lv_event_get_user_data(e);
+ if(dialog_mode==5){screen_dialog_open=false;lv_obj_add_flag(dialog_panel,LV_OBJ_FLAG_HIDDEN);refresh();return;}
+ uint8_t action=side>=4?side:(dialog_mode==1?(side?1:0):(side?3:2));
+ uint8_t plain[5]={(uint8_t)dialog_id,(uint8_t)(dialog_id>>8),(uint8_t)(dialog_id>>16),(uint8_t)(dialog_id>>24),action};
+ uint8_t out[34];out[0]=0xb3;esp_fill_random(out+1,12);mbedtls_gcm_context ctx;mbedtls_gcm_init(&ctx);
+ bool ok=mbedtls_gcm_setkey(&ctx,MBEDTLS_CIPHER_ID_AES,VOICE_KEY,256)==0 && mbedtls_gcm_crypt_and_tag(&ctx,MBEDTLS_GCM_ENCRYPT,5,out+1,12,out,1,plain,out+13,16,out+18)==0;mbedtls_gcm_free(&ctx);
+ if(!ok||!pet_voice_send(out,sizeof(out)))return;
+ if(action>=4){dialog_waiting=true;return;}
+ if(action==3){
+   page=dialog_target;dialog_mode=5;
+   lv_label_set_text(dialog_heading,"继续聊");
+   lv_obj_clean(dialog_text);
+   lv_obj_t *prompt=label(dialog_text,0,0,"按一次按键开始说话，再按一次结束。",0xf1f3e9,&pet_text_font);
+   lv_obj_set_width(prompt,lv_pct(100));
+   lv_label_set_text(dialog_left,"返回");
+   lv_obj_clear_flag(lv_obj_get_parent(dialog_left),LV_OBJ_FLAG_HIDDEN);
+   lv_obj_add_flag(lv_obj_get_parent(dialog_right),LV_OBJ_FLAG_HIDDEN);
+   lv_obj_add_flag(lv_obj_get_parent(dialog_prev),LV_OBJ_FLAG_HIDDEN);
+   lv_obj_add_flag(lv_obj_get_parent(dialog_next),LV_OBJ_FLAG_HIDDEN);
+   lv_obj_add_flag(dialog_pager,LV_OBJ_FLAG_HIDDEN);
+   return;
+ }
+ screen_dialog_open=false;lv_obj_add_flag(dialog_panel,LV_OBJ_FLAG_HIDDEN);refresh();
+}
+static lv_obj_t *dialog_button(int x,int width,const char *text,uint32_t color,int side){
+ lv_obj_t *btn=lv_btn_create(dialog_panel);
+ lv_obj_set_pos(btn,x,130);
+ lv_obj_set_size(btn,width,32);
+ lv_obj_set_style_radius(btn,5,0);
+ lv_obj_set_style_shadow_width(btn,0,0);
+ lv_obj_set_style_bg_color(btn,lv_color_hex(color),0);
+ lv_obj_add_event_cb(btn,dialog_action,LV_EVENT_CLICKED,(void*)(intptr_t)side);
+ lv_obj_t *txt=label(btn,0,0,text,side==1?0x10252a:0xeaf3ee,&pet_text_font);
+ lv_obj_center(txt);
+ return txt;
+}
+
+static void draw_dialog_pet(){
+ if(dialog_pet)paint_pet(dialog_pet,dialog_target,dialog_mode==2?3:dialog_mode==4?1:0);
+}
+
+static void dialog_init(){
+ dialog_panel=lv_obj_create(screen);
+ lv_obj_remove_style_all(dialog_panel);
+ lv_obj_set_size(dialog_panel,640,172);
+ lv_obj_set_style_bg_color(dialog_panel,lv_color_hex(bg),0);
+ lv_obj_set_style_bg_opa(dialog_panel,LV_OPA_COVER,0);
+ lv_obj_clear_flag(dialog_panel,LV_OBJ_FLAG_SCROLLABLE);
+ lv_obj_add_flag(dialog_panel,LV_OBJ_FLAG_HIDDEN);
+
+ dialog_pet=lv_obj_create(dialog_panel);
+ lv_obj_remove_style_all(dialog_pet);
+ lv_obj_set_pos(dialog_pet,12,34);
+ lv_obj_set_size(dialog_pet,96,96);
+ lv_obj_clear_flag(dialog_pet,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+ dialog_pet_name=label(dialog_panel,6,137,"",mint,&pet_small_font);
+ lv_obj_set_width(dialog_pet_name,108);
+ lv_obj_set_style_text_align(dialog_pet_name,LV_TEXT_ALIGN_CENTER,0);
+
+ dialog_heading=label(dialog_panel,132,8,"",mint,&pet_text_font);
+ dialog_tail=lv_obj_create(dialog_panel);
+ lv_obj_remove_style_all(dialog_tail);
+ lv_obj_set_pos(dialog_tail,121,57);
+ lv_obj_set_size(dialog_tail,12,12);
+ lv_obj_set_style_transform_angle(dialog_tail,450,0);
+ lv_obj_set_style_transform_pivot_x(dialog_tail,6,0);
+ lv_obj_set_style_transform_pivot_y(dialog_tail,6,0);
+ lv_obj_set_style_bg_opa(dialog_tail,LV_OPA_COVER,0);
+ lv_obj_clear_flag(dialog_tail,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+ dialog_text=lv_obj_create(dialog_panel);
+ lv_obj_set_pos(dialog_text,130,29);
+ lv_obj_set_size(dialog_text,496,94);
+ lv_obj_set_style_bg_color(dialog_text,lv_color_hex(0x1d303b),0);
+ lv_obj_set_style_border_width(dialog_text,1,0);
+ lv_obj_set_style_radius(dialog_text,7,0);
+ lv_obj_set_style_pad_hor(dialog_text,10,0);
+ lv_obj_set_style_pad_ver(dialog_text,6,0);
+ lv_obj_set_style_pad_row(dialog_text,2,0);
+ lv_obj_set_flex_flow(dialog_text,LV_FLEX_FLOW_COLUMN);
+ lv_obj_set_scroll_dir(dialog_text,LV_DIR_VER);
+ lv_obj_set_scrollbar_mode(dialog_text,LV_SCROLLBAR_MODE_AUTO);
+ dialog_prev=dialog_button(130,35,"<",0x283d49,4);
+ dialog_next=dialog_button(216,35,">",0x283d49,5);
+ dialog_pager=label(dialog_panel,165,138,"",gray,&pet_small_font);
+ lv_obj_set_width(dialog_pager,51);
+ lv_obj_set_style_text_align(dialog_pager,LV_TEXT_ALIGN_CENTER,0);
+ dialog_left=dialog_button(418,91,"取消",0x304651,0);
+ dialog_right=dialog_button(517,109,"发送",mint,1);
+}
+
+static void dialog_visibility(lv_obj_t *object,bool visible){
+ if(visible)lv_obj_clear_flag(object,LV_OBJ_FLAG_HIDDEN);
+ else lv_obj_add_flag(object,LV_OBJ_FLAG_HIDDEN);
+}
+
+static void render_dialog(uint8_t mode,uint8_t target){
+ const uint32_t accent=target?orange:mint;
+ lv_label_set_text(dialog_heading,mode==1?"核对语音":mode==2?"回复":mode==3?"任务未完成":"处理中");
+ lv_obj_set_style_text_color(dialog_heading,lv_color_hex(accent),0);
+ lv_obj_set_style_bg_color(dialog_tail,lv_color_hex(target?0x7b5547:0x49776f),0);
+ lv_obj_set_style_border_color(dialog_text,lv_color_hex(target?0x7b5547:0x49776f),0);
+ lv_label_set_text(dialog_pet_name,target?"CLAUDE CODE":"CODEX");
+ lv_obj_set_style_text_color(dialog_pet_name,lv_color_hex(accent),0);
+ lv_obj_set_style_bg_color(lv_obj_get_parent(dialog_right),lv_color_hex(accent),0);
+ draw_dialog_pet();
+
+ unsigned current=1,total=1;
+ const char *body=dialog_buffer;
+ int consumed=0;
+ bool formatted=mode==2 && sscanf(body,"PAGE %u/%u%n",&current,&total,&consumed)==2
+                && body[consumed]=='\n';
+ if(formatted)body+=consumed+1;
+ lv_obj_clean(dialog_text);
+ if(formatted){
+  char *line=const_cast<char*>(body);
+  while(*line){
+   char *end=strchr(line,'\n');
+   if(end)*end=0;
+   const bool tagged=line[0] && line[1]=='|';
+   char style=tagged?line[0]:'P';
+   uint32_t color=style=='H'?accent:style=='C'?0xf3cc81:style=='Q'?gray:0xf1f3e9;
+   lv_obj_t *row=label(dialog_text,0,0,tagged?line+2:line,color,&pet_text_font);
+   lv_obj_set_width(row,lv_pct(100));
+   lv_obj_set_style_text_line_space(row,2,0);
+   if(style=='C'){
+    lv_obj_set_style_bg_color(row,lv_color_hex(0x14232e),0);
+    lv_obj_set_style_bg_opa(row,LV_OPA_COVER,0);
+    lv_obj_set_style_pad_left(row,4,0);
+   }
+   if(!end)break;
+   line=end+1;
+  }
+ }else{
+  lv_obj_t *row=label(dialog_text,0,0,body,0xf1f3e9,&pet_text_font);
+  lv_obj_set_width(row,lv_pct(100));
+  lv_obj_set_style_text_line_space(row,3,0);
+ }
+ const bool multiple=formatted && total>1;
+ char counter[24];
+ snprintf(counter,sizeof(counter),"%u/%u",current,total);
+ lv_label_set_text(dialog_pager,counter);
+ dialog_visibility(dialog_pager,multiple);
+ dialog_visibility(lv_obj_get_parent(dialog_prev),multiple && current>1);
+ dialog_visibility(lv_obj_get_parent(dialog_next),multiple && current<total);
+ lv_label_set_text(dialog_left,mode==1?"取消":"关闭");
+ lv_label_set_text(dialog_right,mode==1?"发送":"继续聊");
+ dialog_visibility(lv_obj_get_parent(dialog_left),mode!=4);
+ dialog_visibility(lv_obj_get_parent(dialog_right),mode==1||mode==2);
+ dialog_waiting=false;
+ lv_obj_clear_flag(dialog_panel,LV_OBJ_FLAG_HIDDEN);
+ lv_obj_move_foreground(dialog_panel);
+ lv_obj_update_layout(dialog_text);
+ lv_obj_scroll_to_y(dialog_text,0,LV_ANIM_OFF);
+ screen_dialog_open=true;
+}
+static void receive_dialog(const uint8_t *v,size_t n){
+ if(n<39||n>150)return;uint8_t decoded[122];size_t count=n-29;if(count>sizeof(decoded))return;mbedtls_gcm_context ctx;mbedtls_gcm_init(&ctx);
+ int result=mbedtls_gcm_setkey(&ctx,MBEDTLS_CIPHER_ID_AES,VOICE_KEY,256);if(!result)result=mbedtls_gcm_auth_decrypt(&ctx,count,v+1,12,v,1,v+n-16,16,v+13,decoded);mbedtls_gcm_free(&ctx);if(result||count<10)return;
+ uint8_t mode=decoded[0],target=decoded[5];uint32_t id=rd32(decoded+1);uint16_t off=(uint16_t)decoded[6]|(uint16_t)decoded[7]<<8,total=(uint16_t)decoded[8]|(uint16_t)decoded[9]<<8;size_t part=count-10;
+ if((mode!=1&&mode!=2&&mode!=3&&mode!=4)||target>1||total>3000||off+part>total)return;
+ if(off==0){dialog_id=id;dialog_len=total;dialog_received=0;dialog_mode=mode;dialog_target=target;}
+ if(id!=dialog_id||mode!=dialog_mode||target!=dialog_target||total!=dialog_len||off!=dialog_received)return;
+ memcpy(dialog_buffer+off,decoded+10,part);dialog_received+=part;if(dialog_received!=dialog_len)return;dialog_buffer[dialog_len]=0;
+ if(!example_lvgl_lock(500))return;
+ wake_screen();
+ render_dialog(mode,target);
+ example_lvgl_unlock();
 }
 class PetWriteCallback : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) override {
+    if(characteristic->getLength()>29 && characteristic->getData()[0]==0xb2){receive_dialog(characteristic->getData(),characteristic->getLength());return;}
     if(characteristic->getLength()!=12 && characteristic->getLength()!=20 && characteristic->getLength()!=24)return;
     const uint8_t *v=characteristic->getData();
     if(memcmp(v,PET_BLE_KEY,8)!=0)return;
@@ -165,10 +403,19 @@ extern "C" bool pet_voice_send(const uint8_t *data,size_t len){
  if(len){ble_voice->setValue((uint8_t*)data,len);ble_voice->notify();}return true;
 }
 extern "C" int pet_voice_page(void){return page;}
+extern "C" bool pet_voice_can_record(void){return !screen_dialog_open || dialog_mode==5;}
 extern "C" void pet_voice_status(int status){
- if(example_lvgl_lock(500)){voice_status=status;refresh();example_lvgl_unlock();}
+ if(example_lvgl_lock(500)){
+ voice_status=status;
+ if(screen_dialog_open && dialog_mode==5 && status>0){
+   lv_obj_clean(dialog_text);
+   const char *message=status==1?"录音中，再按一次结束。":status==2?"录音传输中，请稍候。":status==3?"正在识别，请稍候。":"语音不可用，请检查蓝牙连接。";
+   lv_obj_t *prompt=label(dialog_text,0,0,message,0xf1f3e9,&pet_text_font);
+   lv_obj_set_width(prompt,lv_pct(100));
+ }
+ refresh();example_lvgl_unlock();}
 }
-void setup(){Serial.begin(115200);analogReadResolution(12);analogSetPinAttenuation(4,ADC_11db);i2c_master_Init();lvgl_port_init();lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);if(example_lvgl_lock(-1)){ui_init();example_lvgl_unlock();}ble_start();pet_voice_start();}
+void setup(){screen_preferences.begin("pet-screen",false);screen_timeout=constrain(screen_preferences.getUInt("minutes",10),1U,60U);screen_last_activity=millis();pinMode(EXAMPLE_PIN_NUM_SYS_OUT,INPUT_PULLUP);Serial.begin(115200);analogReadResolution(12);analogSetPinAttenuation(4,ADC_11db);i2c_master_Init();lvgl_port_init();lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);if(example_lvgl_lock(-1)){ui_init();dialog_init();example_lvgl_unlock();}ble_start();pet_voice_start();}
 // UTF-8-free line protocol: P,<codex-state>,<claude-state>,<5h-left>,<week-left>\n
 String serial_line;
 static void update_battery(){
@@ -183,4 +430,4 @@ static void update_battery(){
     example_lvgl_unlock();
   }
 }
-void loop(){update_battery();while(Serial.available()){char c=Serial.read();if(c=='\n'){if(serial_line=="BAT?")Serial.printf("PET_BAT,%d,%d\n",battery_mv,battery_pct);int a,b,p,w;unsigned long r1=0,r2=0,balance=0xffffffff;int fields=sscanf(serial_line.c_str(),"P,%d,%d,%d,%d,%lu,%lu,%lu",&a,&b,&p,&w,&r1,&r2,&balance);if((fields==4||fields==6||fields==7)&&a>=0&&a<=6&&b>=0&&b<=6){if(update_values(a,b,p,w,r1,r2,balance,false))Serial.println("PET_ACK");}serial_line="";}else if(c!='\r'&&serial_line.length()<80)serial_line+=c;}delay(20);}
+void loop(){if(digitalRead(EXAMPLE_PIN_NUM_SYS_OUT)==LOW)wake_screen();check_screen_timeout();update_battery();while(Serial.available()){char c=Serial.read();if(c=='\n'){if(serial_line=="BAT?")Serial.printf("PET_BAT,%d,%d\n",battery_mv,battery_pct);int a,b,p,w;unsigned long r1=0,r2=0,balance=0xffffffff;int fields=sscanf(serial_line.c_str(),"P,%d,%d,%d,%d,%lu,%lu,%lu",&a,&b,&p,&w,&r1,&r2,&balance);if((fields==4||fields==6||fields==7)&&a>=0&&a<=6&&b>=0&&b<=6){if(update_values(a,b,p,w,r1,r2,balance,false))Serial.println("PET_ACK");}serial_line="";}else if(c!='\r'&&serial_line.length()<80)serial_line+=c;}delay(20);}
