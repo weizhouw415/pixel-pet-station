@@ -204719,4 +204719,3 @@ lv_font_t pet_text_font = {
 
 
 #endif /*#if PET_TEXT_FONT*/
-
