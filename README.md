@@ -1,0 +1,23 @@
+# Pixel Pet Station 像素宠物小站
+
+ESP32-S3-Touch-LCD-3.49 V2 / Rev1.1 的像素宠物桌面屏。单屏显示 Claude Code 与 Codex 的任务状态；Codex 区域显示两种剩余额度、重置时间和可用积分余额。支持 USB / 蓝牙连接、电量估算，以及通过蓝牙传回电脑的语音输入。
+
+电脑端运行在 macOS：本地识别语音，显示可编辑的确认框，用户确认后再创建所选助手的任务。按一次实体键开始录音、再次按键结束；点击宠物选择目标。余额和额度读取依赖本机 Codex 登录与返回的数据；余额不是 API 账户余额。
+
+## 目录
+
+- `firmware/PetStation/`：ESP32 Arduino 固件及其设备驱动，基于微雪示例；原示例许可证见 `firmware/LICENSE.waveshare`。
+- `bridge.py`、`codex_usage.py`、`pet_event.py`：Mac 本机桥接、额度读取与任务事件。
+- `voice_pipeline.py`、`voice-helper/`、`ble-helper/`：本地语音流程、确认和结果窗口源码、蓝牙助手源码。
+- `vendor/serial/`：项目使用的 pyserial 代码。
+- `design/`：界面设计参考图。
+
+## 本机运行与构建说明
+
+目前电脑上的运行服务安装在 `~/Library/Application Support/PixelPetStation/`，由 `~/Library/LaunchAgents/local.pixel-pet-station.plist` 启动。这里的仓库是项目源码目录，修改源码后需要另外部署到运行目录；仓库不自动覆盖正在运行的服务。
+
+固件构建需要 ESP32 Arduino 核心和微雪示例所带的 LVGL 8 库，板型为 ESP32-S3，16 MB Flash，OPI PSRAM，CDC on boot，default_8MB 分区。编译还需要本机私有的 `firmware/PetStation/ble_identity.h` 和 `voice_key.h`：它们与电脑运行目录内对应的设备密钥必须匹配。仓库通过 `.gitignore` 排除了这些密钥、日志、备份、录音、语音模型和编译出的 app。迁移到另一台机器需要安全地转移或重新配对密钥，并单独安装语音模型和依赖。
+
+`voice-helper/` 中保留 macOS 小程序源码与 Info.plist；需要编译为对应的 `.app`，并放入运行目录。`ble-helper/PixelPetBluetooth.swift` 也需要编译并打包为蓝牙助手。现有安装还需要 `faster-whisper` 本地依赖及模型，完整的一键安装脚本尚未提供。
+
+电量是根据电压估算；状态依赖 Codex / Claude Code 的本地事件钩子。语音任务必须经过确认后才会发送。

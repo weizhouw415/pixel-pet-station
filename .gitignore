@@ -1,0 +1,12 @@
+# Local device authentication and personal data
+firmware/PetStation/ble_identity.h
+firmware/PetStation/voice_key.h
+runtime/
+config-backups/
+tasks/
+voice-model/
+voice-deps/
+*.app/
+__pycache__/
+*.py[cod]
+.DS_Store
