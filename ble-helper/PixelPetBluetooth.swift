@@ -152,13 +152,13 @@ DispatchQueue.global(qos:.utility).async {
             if let plain=Data(base64Encoded:String(text.dropFirst(3))), plain.count <= 120 {DispatchQueue.main.async {helper.enqueueUI(plain)}}
             continue
         }
-        guard text.count == 24 || text.count == 40 || text.count == 48 else {continue}
+        guard text.count == 24 || text.count == 40 || text.count == 48 || text.count == 56 else {continue}
         var bytes=[UInt8](); var cursor=text.startIndex;var valid=true
         while cursor < text.endIndex {
             guard let end=text.index(cursor,offsetBy:2,limitedBy:text.endIndex), let b=UInt8(text[cursor..<end],radix:16) else {valid=false;break}
             bytes.append(b);cursor=end
         }
-        if valid && (bytes.count==12 || bytes.count==20 || bytes.count==24) {let data=Data(bytes);DispatchQueue.main.async {helper.enqueue(data)}}
+        if valid && (bytes.count==12 || bytes.count==20 || bytes.count==24 || bytes.count==28) {let data=Data(bytes);DispatchQueue.main.async {helper.enqueue(data)}}
     }
     DispatchQueue.main.async {exit(0)}
 }

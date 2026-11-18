@@ -42,7 +42,7 @@ def main():
             value=rate.get(key)
             if not value or value.get('usedPercent') is None: return None
             return {'remaining_percent':max(0,min(100,100-value['usedPercent'])), 'window_minutes':value.get('windowDurationMins'),'resets_at':value.get('resetsAt')}
-        print(json.dumps({'source':'codex_app_server','primary':window('primary'),'secondary':window('secondary'),'credits':rate.get('credits')},ensure_ascii=False))
+        print(json.dumps({'source':'codex_app_server','primary':window('primary'),'secondary':window('secondary'),'credits':rate.get('credits'),'reset_cards':data.get('rateLimitResetCredits')},ensure_ascii=False))
     finally: server.close()
 if __name__=='__main__':
     try: main()

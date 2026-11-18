@@ -6,15 +6,9 @@ ESP32-S3-Touch-LCD-3.49 V2 / Rev1.1 的像素宠物桌面屏。单屏显示 Clau
 
 ## 界面设计
 
-以下为设计示意，数字和文字仅用于展示。
+根据实际小板界面绘制，图中数据仅作展示。
 
-**双宠物与用量**
-
-![双宠物与 Codex 用量界面设计](design/codex-quota-three-rows.png)
-
-**语音确认与任务结果**
-
-![语音确认、任务结果与继续聊天界面设计](design/voice-screen-design.png)
+![像素宠物小站主界面](design/current-screen.png)
 
 ## 目录
 

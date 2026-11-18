@@ -43,11 +43,14 @@ def limits():
                 cents=int((amount*100).quantize(decimal.Decimal('1'),rounding=decimal.ROUND_HALF_UP))
                 if amount.is_finite() and 0<=cents<0xfffffffe: balance=cents
             except (decimal.DecimalException,ValueError,OverflowError):pass
-        return (*values,*(local_epoch(x.get('resets_at')) for x in windows),balance)
-    except (OSError,ValueError,TypeError,subprocess.SubprocessError): return (-1,-1,0,0,0xffffffff)
+        reset=data.get('reset_cards') or {}
+        count=reset.get('availableCount')
+        cards=count if isinstance(count,int) and not isinstance(count,bool) and 0<=count<0xffffffff else 0xffffffff
+        return (*values,*(local_epoch(x.get('resets_at')) for x in windows),balance,cards)
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError): return (-1,-1,0,0,0xffffffff,0xffffffff)
 
 class Quotas:
-    def __init__(self): self.value=(-1,-1,0,0,0xffffffff);self.fetching=False;self.next=0
+    def __init__(self): self.value=(-1,-1,0,0,0xffffffff,0xffffffff);self.fetching=False;self.next=0
     def update(self):
         if self.fetching or time.monotonic()<self.next:return
         self.fetching=True;self.next=time.monotonic()+60
@@ -96,9 +99,9 @@ class Bluetooth:
                 self.ready=False;screen_dialog.disconnected();print('蓝牙:',event,flush=True)
                 if event=='EXIT':self.proc=None;self.next_retry=time.monotonic()+15
             elif event in ('SCANNING','CONNECTING','CONNECTED','VOICE_READY','VOICE_BEGIN'):print('蓝牙:',event,flush=True)
-    def send(self,a,b,p,w,r1,r2,balance):
+    def send(self,a,b,p,w,r1,r2,balance,cards):
         if not self.ready or not self.proc:return False
-        payload=self.key+bytes([a,b,255 if p<0 else min(p,100),255 if w<0 else min(w,100)])+struct.pack('<III',r1,r2,balance)
+        payload=self.key+bytes([a,b,255 if p<0 else min(p,100),255 if w<0 else min(w,100)])+struct.pack('<IIII',r1,r2,balance,cards)
         try:
             with self.write_lock:self.proc.stdin.write(payload.hex()+'\n');self.proc.stdin.flush()
             return True
@@ -125,15 +128,15 @@ def main():
     while True:
         now=time.monotonic();quotas.update()
         if ble:ble.start();ble.poll()
-        a,b=get_events('codex'),get_events('claude');p,w,r1,r2,balance=quotas.value
+        a,b=get_events('codex'),get_events('claude');p,w,r1,r2,balance,cards=quotas.value
         if conn is None and now>=serial_retry:
             try:conn=serial.Serial(args.port,115200,timeout=.2,write_timeout=2);print('USB 已连接',flush=True)
             except (OSError,serial.SerialException):serial_retry=now+5
-        using_ble=bool(ble and ble.send(a,b,p,w,r1,r2,balance))
+        using_ble=bool(ble and ble.send(a,b,p,w,r1,r2,balance,cards))
         if using_ble and last_transport!='ble':print('当前连接: 蓝牙',flush=True);last_transport='ble'
         if conn:
             try:
-                if not using_ble:conn.write(f'P,{a},{b},{p},{w},{r1},{r2},{balance}\n'.encode())
+                if not using_ble:conn.write(f'P,{a},{b},{p},{w},{r1},{r2},{balance},{cards}\n'.encode())
                 for _ in range(15):
                     if not conn.in_waiting:break
                     line=conn.readline().decode('utf8','replace').strip()
