@@ -90,8 +90,16 @@ static void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_
 }
 
 extern bool pet_screen_touch(bool pressed);
+extern bool pet_screen_is_standby(void);
 static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
+  static uint32_t last_poll;
+  if (pet_screen_is_standby() && lv_tick_elaps(last_poll) < 120) {
+    data->state = LV_INDEV_STATE_REL;
+    return;
+  }
+  last_poll = lv_tick_get();
+
   //static uint8_t read_touchpad_cmd[8] = {0xb5, 0xab, 0xa5, 0x5a, 0x0, 0x0, 0x0, 0x8};
   uint8_t read_touchpad_cmd[11] = {0xb5, 0xab, 0xa5, 0x5a, 0x0, 0x0, 0x0, 0x0e,0x0, 0x0, 0x0};
   uint8_t buff[32] = {0};

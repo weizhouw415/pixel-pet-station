@@ -82,6 +82,10 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     func receiveVoice(_ data:Data) {
         let bytes=[UInt8](data);guard let type=bytes.first else {return}
+        if type == 0xb4 {
+            receiveDesktop(data)
+            return
+        }
         if type == 0xb3 {
             guard bytes.count >= 30, let key=voiceKey else {return}
             do {
@@ -122,13 +126,33 @@ final class Helper: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         sendPending()
     }
     func enqueue(_ bytes: Data) {pending=bytes;sendPending()}
-    func enqueueUI(_ plain: Data) {
-        guard let key=voiceKey,ready else {emit("UI_SEND_ERROR");return}
+    func seal(_ plain: Data, type: UInt8) throws -> Data? {
+        guard let key=voiceKey else {return nil}
+        let sealed=try AES.GCM.seal(plain,using:key,authenticating:Data([type]))
+        guard let combined=sealed.combined else {return nil}
+        return Data([type])+combined
+    }
+    func receiveDesktop(_ data: Data) {
+        guard (47...51).contains(data.count), data.first == 0xb4, let key=voiceKey,
+              let box=try? AES.GCM.SealedBox(combined:Data(data.dropFirst())),
+              let plain=try? AES.GCM.open(box,using:key,authenticating:Data([0xb4])) else {return}
+        emit("DESK_EVENT "+plain.base64EncodedString())
+    }
+    func enqueueUI(_ plain: Data, type: UInt8 = 0xb2, usb: Bool = false) {
+        guard usb || ready else {
+            if type == 0xb2 {emit("UI_SEND_ERROR")}
+            return
+        }
         do {
-            let sealed=try AES.GCM.seal(plain,using:key,authenticating:Data([0xb2]))
-            guard let combined=sealed.combined else {emit("UI_SEND_ERROR");return}
-            uiQueue.append(Data([0xb2])+combined);sendPending()
-        } catch {emit("UI_SEND_ERROR")}
+            guard let packet=try seal(plain,type:type) else {
+                if type == 0xb2 {emit("UI_SEND_ERROR")}
+                return
+            }
+            if usb {emit("DESK_USB "+packet.map {String(format:"%02x",$0)}.joined())}
+            else {uiQueue.append(packet);sendPending()}
+        } catch {
+            if type == 0xb2 {emit("UI_SEND_ERROR")}
+        }
     }
     func sendPending() {
         guard ready, !writing, let p=peripheral, let c=writeChar else {return}
@@ -148,17 +172,27 @@ let helper=Helper();helper.start()
 DispatchQueue.global(qos:.utility).async {
     while let line=readLine() {
         let text=line.trimmingCharacters(in:.whitespacesAndNewlines)
+        if text.hasPrefix("DESK ") || text.hasPrefix("DESK_USB ") || text.hasPrefix("DESK_IN ") {
+            let fields=text.split(separator:" ",maxSplits:1)
+            guard fields.count==2, let data=Data(base64Encoded:String(fields[1])), data.count <= 120 else {continue}
+            let command=fields[0]
+            DispatchQueue.main.async {
+                if command=="DESK_IN" {helper.receiveDesktop(data)}
+                else {helper.enqueueUI(data,type:0xb5,usb:command=="DESK_USB")}
+            }
+            continue
+        }
         if text.hasPrefix("UI ") {
             if let plain=Data(base64Encoded:String(text.dropFirst(3))), plain.count <= 120 {DispatchQueue.main.async {helper.enqueueUI(plain)}}
             continue
         }
-        guard text.count == 24 || text.count == 40 || text.count == 48 || text.count == 56 else {continue}
+        guard text.count == 24 || text.count == 40 || text.count == 48 || text.count == 56 || text.count == 64 else {continue}
         var bytes=[UInt8](); var cursor=text.startIndex;var valid=true
         while cursor < text.endIndex {
             guard let end=text.index(cursor,offsetBy:2,limitedBy:text.endIndex), let b=UInt8(text[cursor..<end],radix:16) else {valid=false;break}
             bytes.append(b);cursor=end
         }
-        if valid && (bytes.count==12 || bytes.count==20 || bytes.count==24 || bytes.count==28) {let data=Data(bytes);DispatchQueue.main.async {helper.enqueue(data)}}
+        if valid && (bytes.count==12 || bytes.count==20 || bytes.count==24 || bytes.count==28 || bytes.count==32) {let data=Data(bytes);DispatchQueue.main.async {helper.enqueue(data)}}
     }
     DispatchQueue.main.async {exit(0)}
 }

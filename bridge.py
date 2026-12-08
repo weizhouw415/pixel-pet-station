@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Local USB/BLE data bridge; it transmits only status and allowance percentages."""
-import argparse,datetime,decimal,json,os,queue,struct,subprocess,sys,threading,time
+"""Local USB/BLE bridge for the desktop assistant and AI workbench."""
+import argparse,base64,binascii,datetime,decimal,json,os,queue,struct,subprocess,sys,threading,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT/'vendor'))
 import serial
 from voice_pipeline import accept_voice
 import screen_dialog
+from desk_link import DeskLink
+from desk_station import DesktopStation
 
 def get_events(provider,now=None):
     now=time.time() if now is None else now
@@ -24,16 +26,21 @@ def get_events(provider,now=None):
         if state in events:return state
     return 0
 
+def local_epoch(value):
+    """Encode the Mac's local wall time for the board's timezone-free display."""
+    if not isinstance(value, (int, float)) or not 0 < value < 0xffffffff:
+        return 0
+    date = datetime.datetime.fromtimestamp(value, datetime.timezone.utc).astimezone()
+    local = int(value + date.utcoffset().total_seconds())
+    return local if 0 < local < 0xffffffff else 0
+
+
 def limits():
     try:
         p=subprocess.run([sys.executable,str(ROOT/'codex_usage.py')],text=True,capture_output=True,timeout=20,check=True)
         data=json.loads(p.stdout)
         windows=[data.get(k) or {} for k in ('primary','secondary')]
         values=[round(x.get('remaining_percent',-1)) for x in windows]
-        def local_epoch(value):
-            if not isinstance(value,(int,float)) or not 0<value<0xffffffff:return 0
-            date=datetime.datetime.fromtimestamp(value,datetime.timezone.utc).astimezone()
-            return int(value+date.utcoffset().total_seconds())
         credit=data.get('credits') or {}
         balance=0xffffffff
         if credit.get('unlimited') is True: balance=0xfffffffe
@@ -75,7 +82,7 @@ class Bluetooth:
             threading.Thread(target=read,daemon=True).start()
         except OSError as exc:
             print('蓝牙助手启动失败:',exc,flush=True);self.next_retry=time.monotonic()+15
-    def poll(self):
+    def poll(self, desktop, write_usb):
         while True:
             try:proc,event=self.events.get_nowait()
             except queue.Empty:break
@@ -85,6 +92,14 @@ class Bluetooth:
                 parts=event.split(' ',2)
                 if len(parts)==3 and parts[1] in ('0','1'):accept_voice(int(parts[1]),parts[2])
             elif event.startswith('UI_EVENT '):screen_dialog.accept_event(event.split(' ',1)[1])
+            elif event.startswith('DESK_EVENT '):
+                try:plain=base64.b64decode(event[11:],validate=True)
+                except (ValueError,binascii.Error):continue
+                desktop.event(plain)
+            elif event.startswith('DESK_USB '):
+                packet=event[9:]
+                if desktop.transport=='usb' and 84<=len(packet)<=298:
+                    write_usb(('D,'+packet+'\n').encode('ascii'))
             elif event in ('UI_SEND_ERROR','UI_AUTH_ERROR'):screen_dialog.disconnected();print('屏幕交互连接异常',flush=True)
             elif event.startswith('VOICE_ERROR'):
                 print('语音传输未完成，请重试',flush=True)
@@ -99,9 +114,9 @@ class Bluetooth:
                 self.ready=False;screen_dialog.disconnected();print('蓝牙:',event,flush=True)
                 if event=='EXIT':self.proc=None;self.next_retry=time.monotonic()+15
             elif event in ('SCANNING','CONNECTING','CONNECTED','VOICE_READY','VOICE_BEGIN'):print('蓝牙:',event,flush=True)
-    def send(self,a,b,p,w,r1,r2,balance,cards):
+    def send(self,a,b,p,w,r1,r2,balance,cards,clock):
         if not self.ready or not self.proc:return False
-        payload=self.key+bytes([a,b,255 if p<0 else min(p,100),255 if w<0 else min(w,100)])+struct.pack('<IIII',r1,r2,balance,cards)
+        payload=self.key+bytes([a,b,255 if p<0 else min(p,100),255 if w<0 else min(w,100)])+struct.pack('<IIIII',r1,r2,balance,cards,clock)
         try:
             with self.write_lock:self.proc.stdin.write(payload.hex()+'\n');self.proc.stdin.flush()
             return True
@@ -115,6 +130,32 @@ class Bluetooth:
             return True
         except (OSError,BrokenPipeError):self.ready=False;return False
 
+    def send_desktop(self, frames, transport):
+        command='DESK_USB ' if transport=='usb' else 'DESK '
+        if transport=='ble' and not self.ready:
+            return False
+        return self._send_helper(command, frames)
+
+    def desktop_from_usb(self, packet):
+        if len(packet) in (94,102):
+            try:data=bytes.fromhex(packet)
+            except ValueError:return
+            self._send_helper('DESK_IN ',[data])
+
+    def _send_helper(self, command, frames):
+        if not self.proc:
+            return False
+        try:
+            with self.write_lock:
+                self.proc.stdin.write(''.join(
+                    command+base64.b64encode(frame).decode('ascii')+'\n' for frame in frames
+                ))
+                self.proc.stdin.flush()
+            return True
+        except (OSError,BrokenPipeError):
+            self.ready=False
+            return False
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--port',default='/dev/cu.usbmodem1101');args=ap.parse_args()
     try:
@@ -124,28 +165,51 @@ def main():
     except (OSError,ValueError) as exc:
         print('蓝牙密钥不可用:',exc,flush=True);ble=None
     screen_dialog.set_sender(ble.send_screen if ble else None)
-    quotas=Quotas();conn=None;serial_retry=0;last_transport=''
+    station=DesktopStation(ROOT)
+    desktop=DeskLink(station,ble.send_desktop if ble else lambda *_:False,local_epoch)
+    quotas=Quotas();conn=None;serial_retry=0;last_transport='';next_status=0
+
+    def disconnect_usb():
+        nonlocal conn,serial_retry,last_transport
+        if conn:
+            try:conn.close()
+            except OSError:pass
+        conn=None
+        serial_retry=time.monotonic()+5
+        if last_transport=='usb':last_transport=''
+
+    def write_usb(data):
+        if not conn:return
+        try:conn.write(data)
+        except (OSError,serial.SerialException):disconnect_usb()
+
     while True:
         now=time.monotonic();quotas.update()
-        if ble:ble.start();ble.poll()
-        a,b=get_events('codex'),get_events('claude');p,w,r1,r2,balance,cards=quotas.value
+        if ble:ble.start();ble.poll(desktop,write_usb)
+        station.start()
         if conn is None and now>=serial_retry:
             try:conn=serial.Serial(args.port,115200,timeout=.2,write_timeout=2);print('USB 已连接',flush=True)
             except (OSError,serial.SerialException):serial_retry=now+5
-        using_ble=bool(ble and ble.send(a,b,p,w,r1,r2,balance,cards))
-        if using_ble and last_transport!='ble':print('当前连接: 蓝牙',flush=True);last_transport='ble'
+        using_ble=bool(ble and ble.ready)
+        if now>=next_status:
+            next_status=now+2
+            a,b=get_events('codex'),get_events('claude')
+            p,w,r1,r2,balance,cards=quotas.value
+            clock=local_epoch(time.time())
+            using_ble=bool(ble and ble.send(a,b,p,w,r1,r2,balance,cards,clock))
+            if using_ble and last_transport!='ble':print('当前连接: 蓝牙',flush=True);last_transport='ble'
+            if not using_ble:write_usb(f'P,{a},{b},{p},{w},{r1},{r2},{balance},{cards},{clock}\n'.encode())
+        desktop.sync('ble' if using_ble else 'usb' if conn else None,now)
+        desktop.poll()
         if conn:
             try:
-                if not using_ble:conn.write(f'P,{a},{b},{p},{w},{r1},{r2},{balance},{cards}\n'.encode())
                 for _ in range(15):
                     if not conn.in_waiting:break
                     line=conn.readline().decode('utf8','replace').strip()
-                    if line.startswith('VOICE_DIAG,'):print(line,flush=True)
+                    if line.startswith(('VOICE_DIAG,', 'PET_CLOCK,', 'PET_DESK_READY,')):print(line,flush=True)
+                    elif line.startswith('PET_DESK,') and ble and not using_ble:ble.desktop_from_usb(line[9:])
                     elif line=='PET_ACK' and not using_ble and last_transport!='usb':print('当前连接: USB',flush=True);last_transport='usb'
             except (OSError,serial.SerialException):
-                try:conn.close()
-                except OSError:pass
-                conn=None;serial_retry=now+5
-                if not using_ble:last_transport=''
-        time.sleep(2)
+                disconnect_usb()
+        time.sleep(.1)
 if __name__=='__main__':main()

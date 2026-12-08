@@ -5,8 +5,10 @@
 #include "src/lcd_bl_bsp/lcd_bl_pwm_bsp.h"
 #include <lvgl.h>
 #include <Preferences.h>
+#include <atomic>
 #include <time.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 #include <mbedtls/gcm.h>
 #include "voice_key.h"
 #include <BLEDevice.h>
@@ -15,6 +17,8 @@
 #include "ble_identity.h"
 #include "audio_capture.h"
 #include "voice_capture.h"
+#include "desk_ui.h"
+#include "desk_transport.h"
 extern "C" bool example_lvgl_lock(int timeout_ms);
 extern "C" void example_lvgl_unlock(void);
 extern "C" const lv_font_t pet_font;
@@ -23,37 +27,39 @@ extern "C" const lv_font_t pet_small_font;
 extern "C" const lv_font_t pet_text_font;
 
 static Preferences screen_preferences;
-static volatile uint32_t screen_last_activity=0;
-static volatile bool screen_asleep=false;
+static uint32_t screen_last_activity=0;
+static std::atomic<bool> screen_standby{false};
 static unsigned int screen_timeout=10;
-static portMUX_TYPE screen_mutex=portMUX_INITIALIZER_UNLOCKED;
-static bool wake_screen(){
- portENTER_CRITICAL(&screen_mutex);
- bool was_asleep=screen_asleep;screen_asleep=false;screen_last_activity=millis();
- portEXIT_CRITICAL(&screen_mutex);
- if(was_asleep)setUpduty(LCD_PWM_MODE_255);
- return was_asleep;
+static lv_obj_t *standby_screen, *standby_battery;
+static uint32_t normal_cpu_mhz;
+
+static bool wake_screen();
+extern "C" bool pet_screen_is_standby(void) { return screen_standby.load(); }
+
+extern "C" bool pet_screen_touch(bool pressed) {
+  static bool suppress = false;
+  if (!pressed) { suppress = false; return false; }
+  if (wake_screen()) suppress = true;
+  return suppress;
 }
-extern "C" bool pet_screen_touch(bool pressed){
- static bool suppress=false;
- if(!pressed){suppress=false;return false;}
- if(wake_screen())suppress=true;
- return suppress;
-}
-extern "C" bool pet_screen_button(void){return wake_screen();}
-static void check_screen_timeout(){
- portENTER_CRITICAL(&screen_mutex);
- bool turn_off=!screen_asleep && screen_timeout && (uint32_t)(millis()-screen_last_activity)>=screen_timeout*60000UL;
- if(turn_off)screen_asleep=true;
- portEXIT_CRITICAL(&screen_mutex);
- if(turn_off)setUpduty(LCD_PWM_MODE_0);
+
+extern "C" bool pet_screen_button(void) {
+  if (!example_lvgl_lock(500)) return true;
+  const bool woke = wake_screen();
+  example_lvgl_unlock();
+  return woke;
 }
 static int page=0, states[2]={6,6}, primary=-1, weekly=-1, frame=0;
 static unsigned long last_rx=0;
 static uint32_t quota_reset[2]={0,0}, credit_balance=0xffffffff, reset_cards=0xffffffff;
+static uint32_t clock_epoch=0;
+static int64_t clock_sync_us=0;
+static uint32_t displayed_minute=UINT32_MAX;
+static bool clock_from_ble=false;
+static lv_obj_t *clock_label;
 static int battery_mv=0, battery_pct=-1;
 static volatile int voice_status=0;
-static lv_obj_t *screen, *pets[2], *titles_obj[2], *subtitles_obj[2], *badges_obj[2], *markers[2], *usage, *quota_number[2], *quota_fill[2], *quota_time[2], *credit_number, *cards_number, *connection_icon, *battery_label, *battery_fill;
+static lv_obj_t *screen, *ai_panel, *pets[2], *titles_obj[2], *subtitles_obj[2], *badges_obj[2], *markers[2], *usage, *quota_number[2], *quota_fill[2], *quota_time[2], *credit_number, *cards_number, *connection_icon, *battery_label, *battery_fill;
 static const uint32_t bg=0x151f2b, mint=0x9ce4c9, orange=0xefa982, amber=0xf3cc81, red=0xf3a099, gray=0x9faebc;
 static const char *titles[]={"空闲中","工作中","等待操作","已完成","出错中","连接断开","状态未知"};
 static const char *subtitles[]={"等待任务","正在处理","需要你确认","任务已完成","需要关注","等待重连","等待数据"};
@@ -65,10 +71,10 @@ static void rect(lv_obj_t *parent,int x,int y,int w,int h,uint32_t c,int radius=
 static lv_obj_t *label(lv_obj_t *parent,int x,int y,const char *s,uint32_t c,const lv_font_t *font=&pet_font) {
   lv_obj_t *o=lv_label_create(parent);lv_obj_set_pos(o,x,y);lv_obj_set_style_text_font(o,font,0);lv_obj_set_style_text_color(o,lv_color_hex(c),0);lv_label_set_text(o,s);return o;
 }
-static void paint_pet(lv_obj_t *pet,int which,int s) {
+static void paint_pet(lv_obj_t *pet,int which,int s, bool circle) {
   lv_obj_clean(pet); uint32_t fur=which?0xe2a080:0xe8c8a5, ink=0x263941;
-  if(which==page)rect(pet,0,0,96,96,which?orange:mint,48);
-  rect(pet,2,2,92,92,which?0x44332f:0x203b39,46);
+  if(circle && which==page)rect(pet,0,0,96,96,which?orange:mint,48);
+  if(circle)rect(pet,2,2,92,92,which?0x44332f:0x203b39,46);
   if(which==0){rect(pet,20,19,12,22,fur);rect(pet,64,19,12,22,fur);rect(pet,20,26,56,49,fur);rect(pet,14,38,68,30,fur);rect(pet,20,26,7,15,0xd98e87);rect(pet,69,26,7,15,0xd98e87);}
   else {rect(pet,26,24,44,9,fur);rect(pet,19,32,58,43,fur);rect(pet,12,39,72,27,fur);for(int x=22;x<78;x+=16)rect(pet,x,75,6,9,fur);}
   int eh=(frame&&s!=1)?3:7; rect(pet,31,46,7,eh,ink);rect(pet,58,46,7,eh,ink);rect(pet,44,58,7,4,ink);
@@ -81,9 +87,10 @@ static void paint_pet(lv_obj_t *pet,int which,int s) {
   else if(s==4){rect(pet,20,frame?13:15,56,14,amber,6);rect(pet,16,frame?25:27,64,5,0xd79f4c);}
   else if(s>=5){rect(pet,20,16,56,17,0x8498bd,8);label(pet,78,frame?6:10,"z",0xc4d4ec);}
 }
-static void draw_pet(int which) { paint_pet(pets[which],which,states[which]); }
+static void draw_pet(int which) { paint_pet(pets[which],which,states[which],true); }
 static void draw_dialog_pet();
 static void refresh() {
+  if (screen_standby) return;
   for(int i=0;i<2;i++){
     int st=states[i];lv_label_set_text(titles_obj[i],titles[st]);lv_label_set_text(subtitles_obj[i],subtitles[st]);
     lv_label_set_text(badges_obj[i],badges[st]);lv_obj_set_style_text_color(badges_obj[i],lv_color_hex(state_color(st)),0);
@@ -113,19 +120,64 @@ static void refresh() {
   lv_label_set_text(cards_number,cards);
   if(voice_status){
     const char *vt[]={"","录音中","传输录音","等待确认","语音不可用"};
-    const char *vs[]={"","再按一次结束","请稍候","请在电脑确认","检查蓝牙连接"};
+    const char *vs[]={"","再按一次结束","请稍候","请在小板确认","检查蓝牙连接"};
     lv_label_set_text(titles_obj[page],vt[voice_status]);lv_label_set_text(subtitles_obj[page],vs[voice_status]);
   }
-  draw_pet(1);draw_pet(0);
+  if(deskAiVisible()){draw_pet(1);draw_pet(0);}
+  else deskRefreshPets();
 }
 static volatile bool screen_dialog_open=false;
 static void select_cb(lv_event_t *event){if(voice_status||screen_dialog_open)return;page=(int)(intptr_t)lv_event_get_user_data(event);refresh();}
 static void dialog_on_disconnect();
+static void refresh_clock() {
+  if (clock_epoch == 0) return;
+  const time_t local = static_cast<time_t>(clock_epoch) + (esp_timer_get_time() - clock_sync_us) / 1000000;
+  const uint32_t minute = local / 60;
+  if (minute == displayed_minute) return;
+  struct tm date;
+  char text[16];
+  if (gmtime_r(&local, &date) && strftime(text, sizeof(text), "%m/%d %H:%M", &date)) {
+    lv_label_set_text(clock_label, text);
+    deskSetClock(date);
+    displayed_minute = minute;
+  }
+}
+
+static bool wake_screen() {
+  screen_last_activity = millis();
+  if (!screen_standby) return false;
+
+  setCpuFrequencyMhz(normal_cpu_mhz);
+  lv_scr_load(screen);
+  screen_standby = false;
+  refresh();
+  lv_refr_now(nullptr);
+  setUpduty(LCD_PWM_MODE_255);
+  Serial.println("PET_DISPLAY,ACTIVE");
+  return true;
+}
+
+static void enter_standby() {
+  screen_standby = true;
+  setUpduty(12);  // About 5% of the available backlight duty cycle.
+  lv_scr_load(standby_screen);
+  setCpuFrequencyMhz(80);
+  Serial.printf("PET_DISPLAY,STANDBY,%u MHz\n", (unsigned)getCpuFrequencyMhz());
+}
+
 static void tick(lv_timer_t *) {
- frame=!frame;
+ const uint32_t now = millis();
+ if (!screen_standby && voice_status != 1 && voice_status != 2 &&
+     now - screen_last_activity >= screen_timeout * 60000UL) {
+   enter_standby();
+ }
+
+ refresh_clock();
+ if (!screen_standby) frame=!frame;
  if(last_rx&&millis()-last_rx>15000){states[0]=states[1]=5;last_rx=0;dialog_on_disconnect();refresh();}
- else if(screen_dialog_open){draw_dialog_pet();}
- else {draw_pet(1);draw_pet(0);}
+ else if(!screen_standby && screen_dialog_open){draw_dialog_pet();}
+ else if(!screen_standby && deskAiVisible()){draw_pet(1);draw_pet(0);}
+ deskTick(screen_dialog_open || voice_status, !screen_standby);
 }
 static lv_obj_t *settings_panel=nullptr,*settings_value=nullptr;
 static void settings_adjust(lv_event_t *e){
@@ -271,29 +323,47 @@ static void status_header_init() {
 
 static void settings_init(){
  settings_panel=lv_obj_create(screen);lv_obj_set_pos(settings_panel,390,36);lv_obj_set_size(settings_panel,242,126);lv_obj_set_style_bg_color(settings_panel,lv_color_hex(0x1d303b),0);lv_obj_set_style_border_color(settings_panel,lv_color_hex(0x49776f),0);lv_obj_set_style_radius(settings_panel,8,0);lv_obj_clear_flag(settings_panel,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(settings_panel,LV_OBJ_FLAG_HIDDEN);
- label(settings_panel,8,0,"熄屏时间",mint,&pet_text_font);
- settings_value=label(settings_panel,82,38,"",0xf1f3e9,&pet_text_font);char text[16];snprintf(text,sizeof(text),"%u min",screen_timeout);lv_label_set_text(settings_value,text);
+ lv_obj_set_style_pad_hor(settings_panel,10,0);lv_obj_set_style_pad_ver(settings_panel,8,0);
+ label(settings_panel,5,0,"熄屏时间",mint,&pet_text_font);
+ settings_value=label(settings_panel,82,32,"",0xf1f3e9,&pet_text_font);char text[16];snprintf(text,sizeof(text),"%u min",screen_timeout);lv_label_set_text(settings_value,text);
  for(int i=0;i<2;i++){
-  lv_obj_t *b=lv_btn_create(settings_panel);lv_obj_set_pos(b,i?158:12,32);lv_obj_set_size(b,48,40);lv_obj_set_style_bg_color(b,lv_color_hex(i?mint:0x40525b),0);lv_obj_add_event_cb(b,settings_adjust,LV_EVENT_CLICKED,(void*)(intptr_t)(i?1:-1));
+  lv_obj_t *b=lv_btn_create(settings_panel);lv_obj_set_pos(b,i?158:12,23);lv_obj_set_size(b,48,34);lv_obj_set_style_bg_color(b,lv_color_hex(i?mint:0x40525b),0);lv_obj_add_event_cb(b,settings_adjust,LV_EVENT_CLICKED,(void*)(intptr_t)(i?1:-1));
   lv_obj_t *t=lv_label_create(b);lv_label_set_text(t,i?"+":"-");lv_obj_set_style_text_color(t,lv_color_hex(i?0x10252a:0xffffff),0);lv_obj_center(t);
  }
  lv_obj_t *close=lv_btn_create(settings_panel);lv_obj_set_pos(close,196,0);lv_obj_set_size(close,25,25);lv_obj_set_style_pad_all(close,0,0);lv_obj_add_event_cb(close,settings_toggle,LV_EVENT_CLICKED,NULL);lv_obj_t *x=lv_label_create(close);lv_label_set_text(x,"X");lv_obj_center(x);
+ deskAddSettings(settings_panel);
 }
+static void show_ai(bool visible){
+ deskSetAiVisible(visible);
+ if(visible)lv_obj_clear_flag(ai_panel,LV_OBJ_FLAG_HIDDEN);
+ else lv_obj_add_flag(ai_panel,LV_OBJ_FLAG_HIDDEN);
+ lv_obj_add_flag(settings_panel,LV_OBJ_FLAG_HIDDEN);
+ refresh();
+}
+static void paint_desk_pet(lv_obj_t *pet,int target){paint_pet(pet,target,states[target],false);}
+static void select_desk_pet(int target){if(!voice_status && !screen_dialog_open){page=target;show_ai(true);}}
+static void desk_back_cb(lv_event_t *){if(!voice_status && !screen_dialog_open)show_ai(false);}
 static void ui_init(){
  screen=lv_scr_act();lv_obj_set_style_bg_color(screen,lv_color_hex(bg),0);lv_obj_clear_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
- label(screen,14,10,"CLAUDE CODE",orange,&lv_font_montserrat_14);label(screen,246,10,"CODEX",mint,&lv_font_montserrat_14);
+ ai_panel=lv_obj_create(screen);lv_obj_remove_style_all(ai_panel);lv_obj_set_size(ai_panel,640,172);
+ lv_obj_clear_flag(ai_panel,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+ lv_obj_add_flag(ai_panel,LV_OBJ_FLAG_HIDDEN);
+ label(ai_panel,14,10,"CLAUDE CODE",orange,&lv_font_montserrat_14);label(ai_panel,246,10,"CODEX",mint,&lv_font_montserrat_14);
  for(int i=0;i<2;i++){
-   markers[i]=lv_obj_create(screen);lv_obj_remove_style_all(markers[i]);lv_obj_set_pos(markers[i],i?139:310,15);lv_obj_set_size(markers[i],7,7);lv_obj_set_style_bg_opa(markers[i],LV_OPA_COVER,0);lv_obj_set_style_bg_color(markers[i],lv_color_hex(i?orange:mint),0);lv_obj_set_style_radius(markers[i],4,0);lv_obj_clear_flag(markers[i],LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
+   markers[i]=lv_obj_create(ai_panel);lv_obj_remove_style_all(markers[i]);lv_obj_set_pos(markers[i],i?139:310,15);lv_obj_set_size(markers[i],7,7);lv_obj_set_style_bg_opa(markers[i],LV_OPA_COVER,0);lv_obj_set_style_bg_color(markers[i],lv_color_hex(i?orange:mint),0);lv_obj_set_style_radius(markers[i],4,0);lv_obj_clear_flag(markers[i],LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
  }
- status_header_init();
- rect(screen,10,34,620,1,0x344650);rect(screen,230,44,1,112,0x344650);
+ clock_label = label(ai_panel, 350, 0, "--/-- --:--", 0xadbec0, &lv_font_montserrat_14);
+ lv_obj_set_width(clock_label, 120);
+ lv_obj_set_style_text_align(clock_label, LV_TEXT_ALIGN_CENTER, 0);
+ lv_obj_set_y(clock_label, 17 - lv_font_get_line_height(&lv_font_montserrat_14) / 2);
+ rect(ai_panel,10,34,620,1,0x344650);rect(ai_panel,230,44,1,112,0x344650);
  for(int i=0;i<2;i++){
    int x=i?8:238;int tx=i?110:340;
-   pets[i]=lv_obj_create(screen);lv_obj_remove_style_all(pets[i]);lv_obj_set_pos(pets[i],x,49);lv_obj_set_size(pets[i],96,96);lv_obj_clear_flag(pets[i],LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
-   titles_obj[i]=label(screen,tx,55,"",0xf1f3e9);subtitles_obj[i]=label(screen,tx,80,"",0xadbec0,&pet_small_font);
-   rect(screen,tx,105,108,22,0x293c3d,11);badges_obj[i]=label(screen,tx+9,109,"",mint,&pet_small_font);
+   pets[i]=lv_obj_create(ai_panel);lv_obj_remove_style_all(pets[i]);lv_obj_set_pos(pets[i],x,49);lv_obj_set_size(pets[i],96,96);lv_obj_clear_flag(pets[i],LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+   titles_obj[i]=label(ai_panel,tx,55,"",0xf1f3e9);subtitles_obj[i]=label(ai_panel,tx,80,"",0xadbec0,&pet_small_font);
+   rect(ai_panel,tx,105,108,22,0x293c3d,11);badges_obj[i]=label(ai_panel,tx+9,109,"",mint,&pet_small_font);
  }
- usage=lv_obj_create(screen);lv_obj_remove_style_all(usage);lv_obj_set_pos(usage,460,43);lv_obj_set_size(usage,175,120);lv_obj_clear_flag(usage,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+ usage=lv_obj_create(ai_panel);lv_obj_remove_style_all(usage);lv_obj_set_pos(usage,460,43);lv_obj_set_size(usage,175,120);lv_obj_clear_flag(usage,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
  rect(usage,2,0,1,117,0x344650);
  label(usage,14,0,"5小时",0x9aafb4,&pet_small_font);label(usage,14,40,"本周",0x9aafb4,&pet_small_font);
  quota_time[0]=label(usage,65,0,"--/-- --:--",0x9aafb4,&pet_small_font);quota_time[1]=label(usage,65,40,"--/-- --:--",0x9aafb4,&pet_small_font);
@@ -305,9 +375,26 @@ static void ui_init(){
  label(usage,14,80,"余额",0x9aafb4,&pet_small_font);credit_number=label(usage,14,98,"--",mint,&pet_small_font);label(usage,94,80,"重置卡",0x9aafb4,&pet_text_font);cards_number=label(usage,94,98,"--",0xdfc988,&pet_text_font);
  // Touching either pet selects the assistant used by the physical voice button.
  for(int i=0;i<2;i++){
-   lv_obj_t *touch=lv_obj_create(screen);lv_obj_remove_style_all(touch);lv_obj_set_pos(touch,i?0:232,38);lv_obj_set_size(touch,225,128);lv_obj_clear_flag(touch,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(touch,LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(touch,select_cb,LV_EVENT_CLICKED,(void*)(intptr_t)i);
+   lv_obj_t *touch=lv_obj_create(ai_panel);lv_obj_remove_style_all(touch);lv_obj_set_pos(touch,i?0:232,38);lv_obj_set_size(touch,225,128);lv_obj_clear_flag(touch,LV_OBJ_FLAG_SCROLLABLE);lv_obj_add_flag(touch,LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(touch,select_cb,LV_EVENT_CLICKED,(void*)(intptr_t)i);
  }
- settings_init();refresh();lv_timer_create(tick,500,NULL);
+ lv_obj_t *back=status_container(ai_panel,74,34);lv_obj_set_pos(back,153,0);
+ lv_obj_add_flag(back,LV_OBJ_FLAG_CLICKABLE);
+ lv_obj_add_event_cb(back, desk_back_cb, LV_EVENT_CLICKED, nullptr);
+ label(back,5,9,"< 时钟",0xadbec0,&pet_text_font);
+ deskInit(screen, paint_desk_pet, select_desk_pet);
+ status_header_init();settings_init();
+ standby_screen = lv_obj_create(nullptr);
+ lv_obj_remove_style_all(standby_screen);
+ lv_obj_set_style_bg_color(standby_screen, lv_color_black(), 0);
+ lv_obj_set_style_bg_opa(standby_screen, LV_OPA_COVER, 0);
+ lv_obj_clear_flag(standby_screen, LV_OBJ_FLAG_SCROLLABLE);
+ deskAddStandbyClock(standby_screen);
+ lv_obj_t *standby_power = status_container(standby_screen, 68, 24);
+ lv_obj_align(standby_power, LV_ALIGN_TOP_RIGHT, -12, 8);
+ lv_obj_align(status_image(standby_power, &battery_glyph, 0xb9c7c0), LV_ALIGN_LEFT_MID, 0, 0);
+ standby_battery = label(standby_power, 0, 0, "--", 0xb9c7c0, &lv_font_montserrat_14);
+ lv_obj_align(standby_battery, LV_ALIGN_RIGHT_MID, 0, 0);
+ refresh();lv_timer_create(tick,500,NULL);
 }
 
 #define PET_SERVICE_UUID "1a68756b-f84e-4fc3-bf5b-96bd4c94d001"
@@ -316,10 +403,17 @@ static void ui_init(){
 static BLECharacteristic *ble_ack = nullptr;
 static BLECharacteristic *ble_voice = nullptr;
 static BLEServer *ble_server = nullptr;
-static bool update_values(int a,int b,int p,int w,uint32_t r1,uint32_t r2,uint32_t balance,uint32_t cards,bool is_ble) {
+static bool update_values(int a,int b,int p,int w,uint32_t r1,uint32_t r2,uint32_t balance,uint32_t cards,uint32_t local_time,bool is_ble) {
   if(a<0||a>6||b<0||b>6||p < -1||p>100||w < -1||w>100)return false;
   if(!example_lvgl_lock(500))return false;
-  if((a==1 && states[0]!=1)||(b==1 && states[1]!=1))wake_screen();
+  if (local_time != 0) {
+    const bool new_source = clock_epoch == 0 || clock_from_ble != is_ble;
+    clock_epoch = local_time;
+    clock_sync_us = esp_timer_get_time();
+    clock_from_ble = is_ble;
+    refresh_clock();
+    if (new_source) Serial.printf("PET_CLOCK,%s,%s\n", is_ble ? "BLE" : "USB", lv_label_get_text(clock_label));
+  }
   states[0]=a;states[1]=b;primary=p;weekly=w;quota_reset[0]=r1;quota_reset[1]=r2;credit_balance=balance;reset_cards=cards;last_rx=millis();lv_img_set_src(connection_icon,is_ble?&bluetooth_glyph:&usb_glyph);refresh();example_lvgl_unlock();return true;
 }
 // Encrypted screen messages are assembled only in order; actions carry the same request ID.
@@ -369,7 +463,7 @@ static lv_obj_t *dialog_button(int x,int width,const char *text,uint32_t color,i
 }
 
 static void draw_dialog_pet(){
- if(dialog_pet)paint_pet(dialog_pet,dialog_target,dialog_mode==2?3:dialog_mode==4?1:0);
+ if(dialog_pet)paint_pet(dialog_pet,dialog_target,dialog_mode==2?3:dialog_mode==4?1:0,true);
 }
 
 static void dialog_init(){
@@ -495,22 +589,31 @@ static void receive_dialog(const uint8_t *v,size_t n){
  if(id!=dialog_id||mode!=dialog_mode||target!=dialog_target||total!=dialog_len||off!=dialog_received)return;
  memcpy(dialog_buffer+off,decoded+10,part);dialog_received+=part;if(dialog_received!=dialog_len)return;dialog_buffer[dialog_len]=0;
  if(!example_lvgl_lock(500))return;
- wake_screen();
  render_dialog(mode,target);
  example_lvgl_unlock();
 }
 class PetWriteCallback : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) override {
-    if(characteristic->getLength()>29 && characteristic->getData()[0]==0xb2){receive_dialog(characteristic->getData(),characteristic->getLength());return;}
-    if(characteristic->getLength()!=12 && characteristic->getLength()!=20 && characteristic->getLength()!=24 && characteristic->getLength()!=28)return;
-    const uint8_t *v=characteristic->getData();
-    if(memcmp(v,PET_BLE_KEY,8)!=0)return;
-    int p=v[10]==255?-1:v[10],w=v[11]==255?-1:v[11];
-    uint32_t r1=0,r2=0,balance=0xffffffff,cards=0xffffffff;
-    if(characteristic->getLength()>=20){for(int i=0;i<4;i++){r1|=(uint32_t)v[12+i]<<(8*i);r2|=(uint32_t)v[16+i]<<(8*i);}}
-    if(characteristic->getLength()>=24){balance=0;for(int i=0;i<4;i++)balance|=(uint32_t)v[20+i]<<(8*i);}
-    if(characteristic->getLength()==28){cards=0;for(int i=0;i<4;i++)cards|=(uint32_t)v[24+i]<<(8*i);}
-    if(update_values(v[8],v[9],p,w,r1,r2,balance,cards,true) && ble_ack){
+    const size_t length = characteristic->getLength();
+    const uint8_t *v = characteristic->getData();
+    if (length >= 42 && v[0] == 0xb5) {
+      deskReceivePacket(v, length, true);
+      return;
+    }
+    if (length >= 39 && v[0] == 0xb2) {
+      receive_dialog(v, length);
+      return;
+    }
+    if (length != 12 && length != 20 && length != 24 && length != 28 && length != 32) return;
+    if (memcmp(v, PET_BLE_KEY, 8) != 0) return;
+    const int p = v[10] == 255 ? -1 : v[10];
+    const int w = v[11] == 255 ? -1 : v[11];
+    const uint32_t r1 = length >= 20 ? rd32(v + 12) : 0;
+    const uint32_t r2 = length >= 20 ? rd32(v + 16) : 0;
+    const uint32_t balance = length >= 24 ? rd32(v + 20) : UINT32_MAX;
+    const uint32_t cards = length >= 28 ? rd32(v + 24) : UINT32_MAX;
+    const uint32_t local_time = length == 32 ? rd32(v + 28) : 0;
+    if (update_values(v[8], v[9], p, w, r1, r2, balance, cards, local_time, true) && ble_ack) {
       const uint8_t ack=1;ble_ack->setValue(&ack,1);ble_ack->notify();
     }
   }
@@ -537,6 +640,7 @@ extern "C" bool pet_voice_can_record(void){return !screen_dialog_open || dialog_
 extern "C" void pet_voice_status(int status){
  if(example_lvgl_lock(500)){
  voice_status=status;
+ if((status==1 || status==4) && !deskAiVisible())show_ai(true);
  if(screen_dialog_open && dialog_mode==5 && status>0){
    lv_obj_clean(dialog_text);
    const char *message=status==1?"录音中，再按一次结束。":status==2?"录音传输中，请稍候。":status==3?"正在识别，请稍候。":"语音不可用，请检查蓝牙连接。";
@@ -545,19 +649,68 @@ extern "C" void pet_voice_status(int status){
  }
  refresh();example_lvgl_unlock();}
 }
-void setup(){screen_preferences.begin("pet-screen",false);screen_timeout=constrain(screen_preferences.getUInt("minutes",10),1U,60U);screen_last_activity=millis();pinMode(EXAMPLE_PIN_NUM_SYS_OUT,INPUT_PULLUP);Serial.begin(115200);analogReadResolution(12);analogSetPinAttenuation(4,ADC_11db);i2c_master_Init();lvgl_port_init();lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);if(example_lvgl_lock(-1)){ui_init();dialog_init();example_lvgl_unlock();}ble_start();pet_voice_start();}
-// UTF-8-free line protocol: P,<codex-state>,<claude-state>,<5h-left>,<week-left>\n
+void setup(){normal_cpu_mhz=getCpuFrequencyMhz();screen_preferences.begin("pet-screen",false);screen_timeout=constrain(screen_preferences.getUInt("minutes",10),1U,60U);screen_last_activity=millis();pinMode(EXAMPLE_PIN_NUM_SYS_OUT,INPUT_PULLUP);Serial.begin(115200);analogReadResolution(12);analogSetPinAttenuation(4,ADC_11db);i2c_master_Init();lvgl_port_init();lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);if(example_lvgl_lock(-1)){ui_init();dialog_init();example_lvgl_unlock();}ble_start();pet_voice_start();}
+// Status packets may append reset times, balance, reset cards, and local time.
 String serial_line;
+bool serial_line_overflow=false;
 static void update_battery(){
-  static unsigned long next=0;if(millis()<next)return;next=millis()+5000;
+  static uint32_t last = 0;
+  static bool sampled = false, was_standby = false;
+  const uint32_t now = millis();
+  const bool standby = screen_standby.load();
+  if (sampled && was_standby == standby && now - last < (standby ? 60000U : 5000U)) return;
+  sampled = true;
+  was_standby = standby;
+  last = now;
   uint32_t sum=0;for(int i=0;i<8;i++)sum+=analogReadMilliVolts(4);
   int mv=(sum/8)*3;int pct=mv<2500?-1:constrain((mv-3300)*100/900,0,100);
   battery_mv=mv;battery_pct=pct;
   if(example_lvgl_lock(200)){
     char b[8];if(pct<0)snprintf(b,sizeof(b),"--");else snprintf(b,sizeof(b),"%d%%",pct);
+    if (strcmp(lv_label_get_text(standby_battery), b) != 0) lv_label_set_text(standby_battery,b);
     lv_label_set_text(battery_label,b);
     if(pct<=0)lv_obj_add_flag(battery_fill,LV_OBJ_FLAG_HIDDEN);else{lv_obj_set_width(battery_fill,max(1,pct*15/100));lv_obj_set_style_bg_color(battery_fill,lv_color_hex(pct<20?red:mint),0);lv_obj_clear_flag(battery_fill,LV_OBJ_FLAG_HIDDEN);}
     example_lvgl_unlock();
   }
 }
-void loop(){if(digitalRead(EXAMPLE_PIN_NUM_SYS_OUT)==LOW)wake_screen();check_screen_timeout();update_battery();while(Serial.available()){char c=Serial.read();if(c=='\n'){if(serial_line=="BAT?")Serial.printf("PET_BAT,%d,%d\n",battery_mv,battery_pct);int a,b,p,w;unsigned long r1=0,r2=0,balance=0xffffffff,cards=0xffffffff;int fields=sscanf(serial_line.c_str(),"P,%d,%d,%d,%d,%lu,%lu,%lu,%lu",&a,&b,&p,&w,&r1,&r2,&balance,&cards);if((fields==4||fields==6||fields==7||fields==8)&&a>=0&&a<=6&&b>=0&&b<=6){if(update_values(a,b,p,w,r1,r2,balance,cards,false))Serial.println("PET_ACK");}serial_line="";}else if(c!='\r'&&serial_line.length()<80)serial_line+=c;}delay(20);}
+void loop() {
+  if (digitalRead(EXAMPLE_PIN_NUM_SYS_OUT) == LOW) pet_screen_button();
+  update_battery();
+
+  while (Serial.available()) {
+    const char c = Serial.read();
+    if (c == '\n') {
+      if (serial_line_overflow) {
+        serial_line = "";
+        serial_line_overflow = false;
+        continue;
+      }
+      if (serial_line.startsWith("D,")) {
+        deskReceiveSerial(serial_line.c_str() + 2);
+        serial_line = "";
+        continue;
+      }
+      if (serial_line == "DISPLAY?") {
+        if (example_lvgl_lock(200)) {
+          Serial.printf("PET_DISPLAY,%s,%u,%u\n", screen_standby ? "STANDBY" : "ACTIVE",
+                        (unsigned)getCpuFrequencyMhz(), screen_timeout);
+          example_lvgl_unlock();
+        }
+      }
+      if (serial_line == "BAT?") Serial.printf("PET_BAT,%d,%d\n", battery_mv, battery_pct);
+      int a, b, p, w;
+      unsigned long r1 = 0, r2 = 0, balance = UINT32_MAX, cards = UINT32_MAX, local_time = 0;
+      const int fields = sscanf(serial_line.c_str(), "P,%d,%d,%d,%d,%lu,%lu,%lu,%lu,%lu",
+          &a, &b, &p, &w, &r1, &r2, &balance, &cards, &local_time);
+      if ((fields == 4 || (fields >= 6 && fields <= 9)) &&
+          update_values(a, b, p, w, r1, r2, balance, cards, local_time, false)) {
+        Serial.println("PET_ACK");
+      }
+      serial_line = "";
+    } else if (c != '\r' && !serial_line_overflow) {
+      if (serial_line.length() < 300) serial_line += c;
+      else serial_line_overflow = true;
+    }
+  }
+  delay(screen_standby ? 40 : 20);
+}

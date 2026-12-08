@@ -10,6 +10,15 @@ bool pet_audio_init(void) {
   record_device=get_record_handle();
   if (!record_device) return false;
   if (esp_codec_dev_set_in_gain(record_device,35.0)!=0) return false;
+  return pet_audio_resume();
+}
+
+bool pet_audio_pause(void) {
+  return record_device && esp_codec_dev_close(record_device) == 0;
+}
+
+bool pet_audio_resume(void) {
+  if (!record_device) return false;
   esp_codec_dev_sample_info_t fs = {.sample_rate=16000,.channel=2,.bits_per_sample=16};
   return esp_codec_dev_open(record_device,&fs)==0;
 }
